@@ -7,16 +7,18 @@ SearXNG / Open WebUI / Open Terminal を、sudo なし・mise と Nix だけで�
 | SearXNG | http://127.0.0.1:8888 | Nix (`nixpkgs#searxng`) |
 | Open WebUI | http://127.0.0.1:8080 | `uvx open-webui@0.13.5` |
 | Open Terminal | http://127.0.0.1:8000 | `uvx open-terminal@0.18.9` |
+| vLLM | http://127.0.0.1:8001/v1 | `uvx vllm@0.34.0` (OpenAI 互換。Open WebUI の LLM 基盤) |
 | Docling Serve | http://127.0.0.1:5001 | `uvx docling-serve@1.41.0` (CPU 版 torch) |
-| Caddy | https://\<このマシンのIP\>:8443 | Nix (`nixpkgs#caddy`)。Open WebUI を LAN に公開 |
+| Caddy | https://\<このマシンのIP\>:8443 | Nix (`nixpkgs#caddy`)。Open WebUI (`/`) と vLLM API (`/v1/*`) を LAN に公開 |
 
 その他に、毎日 03:30 の Open WebUI バックアップ (systemd timer) を持つ。
 
-Open WebUI のバックエンドの Ollama (`127.0.0.1:11434`) は別途用意しておくこと。
+Open WebUI の LLM 基盤は vLLM (Ollama は使わない)。
 
 ## 前提
 
 - Linux (systemd), `git`, `curl`
+- vLLM を使う場合: NVIDIA GPU と、CUDA 12.9 以上に対応したドライバ (確認済み: RTX 5060 Ti 16GB / ドライバ 580 / CUDA 13.0)。GPU が無いマシンでは `bin/vllm` はメッセージを出して終了し、他のサービスには影響しない。
 - Nix 2.24 以上 (`nix-command` と `flakes` が有効)
 
 Nix の experimental features が無効だと `mise bootstrap` が
@@ -83,6 +85,37 @@ curl -s 'http://127.0.0.1:8888/search?q=test&format=json' | head -c 200
 curl -s http://127.0.0.1:8000/health
 ```
 
+## vLLM
+
+Open WebUI から OpenAI 互換 API (`http://127.0.0.1:8001/v1`) として使う。API キーは自動生成 (`~/.config/ai-stack/vllm.key`) で、`bin/open-webui` にも同じ値が渡される。
+
+既定のモデルは `openai/gpt-oss-20b` (MXFP4、約13GB)。VRAM 16GB 向けに `--max-model-len 16384` / `--gpu-memory-utilization 0.90` としている。
+初回起動時にモデルを Hugging Face から取得するため、数分〜十数分かかる。
+
+モデルや引数を変えるには `~/.config/ai-stack/vllm.env` を作る (リポジトリには含めない)。
+
+```sh
+cat > ~/.config/ai-stack/vllm.env <<'EOF'
+VLLM_MODEL=Qwen/Qwen3-14B-AWQ
+VLLM_MAX_MODEL_LEN=16384
+VLLM_GPU_UTIL=0.90
+VLLM_EXTRA_ARGS=
+EOF
+systemctl --user restart dev.mise.vllm
+```
+
+動作確認:
+
+```sh
+curl -s http://127.0.0.1:8001/v1/models -H "Authorization: Bearer $(cat ~/.config/ai-stack/vllm.key)"
+journalctl --user -u dev.mise.vllm -f
+```
+
+注意:
+- GPU メモリを vLLM が占有する。同じ GPU を使う Ollama (別途 systemd サービス等で稼働中なら) のモデルがロードされていると、vLLM の起動がメモリ不足で失敗する。Ollama は `ollama stop <モデル>` で解放するか、停止しておくこと。
+- モデルの読み込み中は API が応答しない。Open WebUI から見えるまで `journalctl` で完了を待つ。
+- Open WebUI の接続設定は永続設定のため、既存の `~/.open-webui/webui.db` がある場合は環境変数より DB の値が優先される。管理画面 → 設定 → 接続 で、OpenAI API に `http://127.0.0.1:8001/v1` と `vllm.key` の値を設定し、Ollama API を無効にすること。DB の値を無視して常に環境変数を使いたい場合は `bin/open-webui` に `export ENABLE_PERSISTENT_CONFIG=false` を追加する (管理画面での設定変更は再起動で失われる)。
+
 ## LAN への公開 (Caddy)
 
 Caddy が `:8443` (全インターフェース) で待ち受け、Open WebUI (`127.0.0.1:8080`) へ中継する。
@@ -98,7 +131,25 @@ cat ~/.local/share/caddy/pki/authorities/local/root.crt
 ```
 
 - ホストのファイアウォールで 8443/tcp を LAN に対して許可する必要がある (ufw なら `sudo ufw allow from <LAN> to any port 8443 proto tcp`)。
-- 公開されるのは Open WebUI のみ。SearXNG / Open Terminal / Docling は 127.0.0.1 のまま。
+- 公開されるのは Open WebUI (`/`) と vLLM の OpenAI 互換 API (`/v1/*`) のみ。SearXNG / Open Terminal / Docling は 127.0.0.1 のまま。vLLM の `/metrics` や `/docs` など `/v1` 以外は公開されない。
+
+### vLLM API を LAN から使う
+
+```sh
+KEY=$(cat ~/.config/ai-stack/vllm.key)   # このマシン上で取得してクライアントに渡す
+
+# ルートCAを信頼する場合 (root.crt はこのマシンから取得して配布)
+curl --cacert root.crt https://<このマシンのIP>:8443/v1/models -H "Authorization: Bearer $KEY"
+
+# 警告を無視する場合
+curl -k https://<このマシンのIP>:8443/v1/chat/completions \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"openai/gpt-oss-20b","messages":[{"role":"user","content":"hi"}]}'
+```
+
+OpenAI 互換クライアントには `base_url=https://<IP>:8443/v1`、`api_key=<vllm.key の値>` を渡す。
+- 認証は vLLM の API キーだけが担う (Caddy 側に認証はない)。キーが漏れたら `~/.config/ai-stack/vllm.key` を削除し、`systemctl --user restart dev.mise.vllm dev.mise.open-webui` で再生成して反映する。
+- ストリーミング (SSE) が遅延しないよう、`/v1` では Caddy の圧縮を無効にし即時フラッシュしている。
 - 外部から到達できる状態になるため、Open WebUI の管理者パスワードを強いものにし、不要ならサインアップを無効にする (管理画面 → 設定 → 一般)。
 
 ## バックアップ
@@ -131,6 +182,7 @@ Open WebUI 側の設定は永続設定なので、既存の `~/.open-webui/webui
 |---|---|
 | `~/.config/ai-stack/searxng.secret` | SearXNG の `secret_key` |
 | `~/.config/ai-stack/open-terminal.key` | Open Terminal の API キー (Open WebUI の接続設定に貼る) |
+| `~/.config/ai-stack/vllm.key` | vLLM の API キー (Open WebUI にも自動で渡される) |
 
 ```sh
 cat ~/.config/ai-stack/open-terminal.key
@@ -143,6 +195,7 @@ cat ~/.config/ai-stack/open-terminal.key
 mise run searxng
 mise run open-webui
 mise run open-terminal
+mise run vllm
 mise run docling
 mise run caddy
 
