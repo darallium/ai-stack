@@ -1,0 +1,27 @@
+#!/bin/sh
+set -eu
+here=$(cd "$(dirname "$0")/.." && pwd)
+cd "$HOME"
+
+if ! command -v nvidia-smi >/dev/null 2>&1 || ! nvidia-smi -L >/dev/null 2>&1; then
+  echo "vllm: NVIDIA GPU not found; not starting" >&2
+  exit 0
+fi
+
+# モデルなどの上書き: ~/.config/ai-stack/vllm.env に VLLM_MODEL=... のように書く
+env_file="${XDG_CONFIG_HOME:-$HOME/.config}/ai-stack/vllm.env"
+if [ -f "$env_file" ]; then
+  . "$env_file"
+fi
+
+VLLM_API_KEY=$("$here/bin/_secret" vllm.key)
+export VLLM_API_KEY
+
+# VLLM_EXTRA_ARGS は意図的に単語分割する
+# shellcheck disable=SC2086
+exec "$HOME/.local/bin/mise" -C "$here" exec -- \
+  uvx --python 3.12 vllm@0.34.0 serve "${VLLM_MODEL:-openai/gpt-oss-20b}" \
+  --host 127.0.0.1 --port 8001 \
+  --max-model-len "${VLLM_MAX_MODEL_LEN:-16384}" \
+  --gpu-memory-utilization "${VLLM_GPU_UTIL:-0.90}" \
+  ${VLLM_EXTRA_ARGS:-}

@@ -27,6 +27,13 @@ command = "~/workdir/ai-stack/bin/open-terminal"
 restart = "on-failure"
 requires_tools = true
 
+[bootstrap.services.vllm]
+scope = "user"
+description = "vLLM OpenAI-compatible server (127.0.0.1:8001, NVIDIA GPU required)"
+command = "~/workdir/ai-stack/bin/vllm"
+restart = "on-failure"
+requires_tools = true
+
 [bootstrap.services.docling]
 scope = "user"
 description = "Docling Serve (127.0.0.1:5001)"
@@ -70,6 +77,10 @@ run = "bin/open-webui"
 description = "Run Open Terminal in the foreground"
 run = "bin/open-terminal"
 
+[tasks.vllm]
+description = "Run vLLM in the foreground"
+run = "bin/vllm"
+
 [tasks.docling]
 description = "Run Docling Serve in the foreground"
 run = "bin/docling"
@@ -84,4 +95,4 @@ run = "bin/backup-open-webui"
 
 [tasks.status]
 description = "Show daemon and timer state"
-run = "systemctl --user --no-pager status dev.mise.searxng dev.mise.open-webui dev.mise.open-terminal dev.mise.docling dev.mise.caddy; systemctl --user list-timers --no-pager dev.mise.backup-open-webui-daily.timer"
+run = "systemctl --user --no-pager status dev.mise.searxng dev.mise.open-webui dev.mise.open-terminal dev.mise.vllm dev.mise.docling dev.mise.caddy; systemctl --user list-timers --no-pager dev.mise.backup-open-webui-daily.timer"

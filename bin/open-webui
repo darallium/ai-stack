@@ -3,7 +3,10 @@ set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 cd "$HOME"
 export DATA_DIR="$HOME/.open-webui"
-export OLLAMA_BASE_URL="http://127.0.0.1:11434"
+export ENABLE_OLLAMA_API=false
+export OPENAI_API_BASE_URL="http://127.0.0.1:8001/v1"
+OPENAI_API_KEY=$("$here/bin/_secret" vllm.key)
+export OPENAI_API_KEY
 export ENABLE_WEB_SEARCH=true
 export WEB_SEARCH_ENGINE=searxng
 export SEARXNG_QUERY_URL="http://127.0.0.1:8888/search?q=<query>"
