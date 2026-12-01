@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+here=$(cd "$(dirname "$0")/.." && pwd)
+cd "$HOME"
+# CPU 版 torch (CUDA 版は数GBあり、aarch64 でも安定して動く)
+exec "$HOME/.local/bin/mise" -C "$here" exec -- \
+  uvx --torch-backend cpu docling-serve@1.41.0 run --host 127.0.0.1 --port 5001

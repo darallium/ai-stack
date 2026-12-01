@@ -5,26 +5,54 @@ uv = "0.13.10"
 
 [bootstrap.packages]
 "nix:searxng" = "latest"
+"nix:caddy" = "latest"
 
 [bootstrap.services.searxng]
 scope = "user"
 description = "SearXNG metasearch (127.0.0.1:8888)"
-command = "{{config_root}}/bin/searxng"
+command = "~/workdir/ai-stack/bin/searxng"
 restart = "on-failure"
 
 [bootstrap.services.open-webui]
 scope = "user"
 description = "Open WebUI (127.0.0.1:8080)"
-command = "{{config_root}}/bin/open-webui"
+command = "~/workdir/ai-stack/bin/open-webui"
 restart = "on-failure"
 requires_tools = true
 
 [bootstrap.services.open-terminal]
 scope = "user"
 description = "Open Terminal API (127.0.0.1:8000)"
-command = "{{config_root}}/bin/open-terminal"
+command = "~/workdir/ai-stack/bin/open-terminal"
 restart = "on-failure"
 requires_tools = true
+
+[bootstrap.services.docling]
+scope = "user"
+description = "Docling Serve (127.0.0.1:5001)"
+command = "~/workdir/ai-stack/bin/docling"
+restart = "on-failure"
+requires_tools = true
+
+[bootstrap.services.caddy]
+scope = "user"
+description = "Caddy reverse proxy for Open WebUI (LAN :8443)"
+command = "~/workdir/ai-stack/bin/caddy"
+restart = "on-failure"
+
+# 毎日 03:30 に Open WebUI のデータを退避 (最新14世代を保持)
+[bootstrap.linux.systemd.units.backup-open-webui]
+description = "Back up Open WebUI data"
+type = "oneshot"
+exec_start = "~/workdir/ai-stack/bin/backup-open-webui"
+start = false
+wanted_by = []
+
+[bootstrap.linux.systemd.units.backup-open-webui-daily]
+description = "Daily Open WebUI backup"
+on_calendar = "*-*-* 03:30:00"
+persistent = true
+unit = "backup-open-webui"
 
 # idempotent: lets the user services start at boot without a login session
 [tasks.bootstrap]
@@ -42,6 +70,18 @@ run = "bin/open-webui"
 description = "Run Open Terminal in the foreground"
 run = "bin/open-terminal"
 
+[tasks.docling]
+description = "Run Docling Serve in the foreground"
+run = "bin/docling"
+
+[tasks.caddy]
+description = "Run Caddy in the foreground"
+run = "bin/caddy"
+
+[tasks.backup]
+description = "Back up Open WebUI data now"
+run = "bin/backup-open-webui"
+
 [tasks.status]
-description = "Show daemon state"
-run = "systemctl --user --no-pager status dev.mise.searxng dev.mise.open-webui dev.mise.open-terminal"
+description = "Show daemon and timer state"
+run = "systemctl --user --no-pager status dev.mise.searxng dev.mise.open-webui dev.mise.open-terminal dev.mise.docling dev.mise.caddy; systemctl --user list-timers --no-pager dev.mise.backup-open-webui-daily.timer"

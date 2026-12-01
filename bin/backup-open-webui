@@ -1,0 +1,22 @@
+#!/bin/sh
+set -eu
+here=$(cd "$(dirname "$0")/.." && pwd)
+src="$HOME/.open-webui"
+dest="${XDG_DATA_HOME:-$HOME/.local/share}/ai-stack/backups"
+keep=14
+
+[ -f "$src/webui.db" ] || { echo "no $src/webui.db; nothing to back up"; exit 0; }
+
+ts=$(date +%Y%m%d-%H%M%S)
+mkdir -p "$dest/$ts"
+
+# webui.db は WAL 運用中でも整合した状態で取れる SQLite backup API を使う
+"$HOME/.local/bin/mise" -C "$here" exec -- \
+  uv run --no-project --python 3.11 python "$here/bin/_sqlite_backup.py" \
+  "$src/webui.db" "$dest/$ts/webui.db"
+
+# uploads / vector_db は稼働中のコピーなので best effort (終了コード1 = 読み取り中に変更あり)
+tar -C "$src" -czf "$dest/$ts/files.tar.gz" --ignore-failed-read uploads vector_db || [ $? -eq 1 ]
+
+find "$dest" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*-[0-9]*' | sort | head -n -"$keep" | xargs -r rm -rf --
+echo "backup done: $dest/$ts"

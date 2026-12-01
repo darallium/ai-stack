@@ -1,0 +1,13 @@
+{
+	admin off
+	auto_https disable_redirects
+}
+
+# LAN 向け。ホスト名なしで待ち受け、接続先 IP / ホスト名ごとに内部CAで証明書を発行する。
+:8443 {
+	tls internal {
+		on_demand
+	}
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:8080
+}
