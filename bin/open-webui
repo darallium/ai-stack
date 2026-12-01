@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+here=$(cd "$(dirname "$0")/.." && pwd)
+cd "$HOME"
+export DATA_DIR="$HOME/.open-webui"
+export OLLAMA_BASE_URL="http://127.0.0.1:11434"
+export ENABLE_WEB_SEARCH=true
+export WEB_SEARCH_ENGINE=searxng
+export SEARXNG_QUERY_URL="http://127.0.0.1:8888/search?q=<query>"
+exec "$HOME/.local/bin/mise" -C "$here" exec -- \
+  uvx --python 3.11 open-webui@0.13.5 serve --host 127.0.0.1 --port 8080

@@ -1,0 +1,47 @@
+min_version = "2026.11.0"
+
+[tools]
+uv = "0.13.10"
+
+[bootstrap.packages]
+"nix:searxng" = "latest"
+
+[bootstrap.services.searxng]
+scope = "user"
+description = "SearXNG metasearch (127.0.0.1:8888)"
+command = "{{config_root}}/bin/searxng"
+restart = "on-failure"
+
+[bootstrap.services.open-webui]
+scope = "user"
+description = "Open WebUI (127.0.0.1:8080)"
+command = "{{config_root}}/bin/open-webui"
+restart = "on-failure"
+requires_tools = true
+
+[bootstrap.services.open-terminal]
+scope = "user"
+description = "Open Terminal API (127.0.0.1:8000)"
+command = "{{config_root}}/bin/open-terminal"
+restart = "on-failure"
+requires_tools = true
+
+# idempotent: lets the user services start at boot without a login session
+[tasks.bootstrap]
+run = "loginctl enable-linger \"$USER\" || echo 'WARN: enable-linger failed; services only run while logged in'"
+
+[tasks.searxng]
+description = "Run SearXNG in the foreground"
+run = "bin/searxng"
+
+[tasks.open-webui]
+description = "Run Open WebUI in the foreground"
+run = "bin/open-webui"
+
+[tasks.open-terminal]
+description = "Run Open Terminal in the foreground"
+run = "bin/open-terminal"
+
+[tasks.status]
+description = "Show daemon state"
+run = "systemctl --user --no-pager status dev.mise.searxng dev.mise.open-webui dev.mise.open-terminal"

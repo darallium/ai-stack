@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+here=$(cd "$(dirname "$0")/.." && pwd)
+cd "$HOME"
+OPEN_TERMINAL_API_KEY=$("$here/bin/_secret" open-terminal.key)
+export OPEN_TERMINAL_API_KEY
+exec "$HOME/.local/bin/mise" -C "$here" exec -- \
+  uvx open-terminal@0.18.9 run --host 127.0.0.1 --port 8000 --cwd "$HOME"

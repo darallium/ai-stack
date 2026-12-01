@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+here=$(cd "$(dirname "$0")/.." && pwd)
+export SEARXNG_SETTINGS_PATH="$here/searxng/settings.yml"
+SEARXNG_SECRET=$("$here/bin/_secret" searxng.secret)
+export SEARXNG_SECRET
+exec "$HOME/.nix-profile/bin/searxng-run"
