@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# コンテナ内で実行される (/serve.sh としてマウント)。
+# Adapted from Public-Bytes/glm-5.3-one-spark scripts/serve-one-spark.sh (MIT).
+set -euo pipefail
+
+# .pth の import hook を site-packages に入れるため、起動のたびに実行が必要 (one-spark の手順)
+python3 /opt/glm53/patch_glm_video_placeholders.py
+
+args=(
+  serve /model
+  --served-model-name "$VLLM_SERVED_NAME"
+  --host 127.0.0.1 --port 8001
+  --tensor-parallel-size 1
+  --tool-call-parser glm47 --enable-auto-tool-choice
+  --reasoning-parser glm45
+  --enable-prefix-caching --no-enable-flashinfer-autotune
+  --quantization exl3
+  --max-model-len "$VLLM_MAX_MODEL_LEN"
+  --gpu-memory-utilization "$VLLM_GPU_UTIL"
+  --max-num-seqs "$VLLM_MAX_NUM_SEQS"
+  --max-num-batched-tokens "$VLLM_MAX_BATCHED_TOKENS"
+  --kv-cache-dtype fp8
+  --chat-template /opt/glm53/chat_template.jinja
+  --limit-mm-per-prompt '{"image":2,"video":0}' --skip-mm-profiling
+  --cudagraph-capture-sizes 1 2 4 8 16 24 32
+)
+
+case "$VLLM_SPEC" in
+  none) ;;
+  mtp) args+=(--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":${VLLM_SPEC_TOKENS}}") ;;
+  *) echo "VLLM_SPEC must be none or mtp" >&2; exit 2 ;;
+esac
+
+exec vllm "${args[@]}"

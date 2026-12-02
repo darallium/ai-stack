@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# DGX Spark 上で vLLM のコンテナイメージとモデルを用意し、サービスを再起動する (何度実行しても安全)。
+#   --if-spark  Spark 以外では何もせず成功する (mise bootstrap から呼ぶため)
+set -euo pipefail
+here=$(cd "$(dirname "$0")/.." && pwd)
+cd "$HOME"
+
+# shellcheck source=bin/_vllm_env
+. "$here/bin/_vllm_env"
+
+if ! is_spark; then
+  if [ "${1:-}" = --if-spark ]; then
+    echo "vllm-setup: not a DGX Spark; skipping"
+    exit 0
+  fi
+  echo "vllm-setup: DGX Spark (aarch64 / GB10) only" >&2
+  exit 1
+fi
+
+if ! docker info >/dev/null 2>&1; then
+  echo "vllm-setup: docker is not usable by $USER. Docker と NVIDIA Container Toolkit、docker グループへの所属が必要 (README 参照)" >&2
+  exit 1
+fi
+
+echo "== 1/3 image: $VLLM_IMAGE"
+docker image inspect "$VLLM_IMAGE" >/dev/null 2>&1 || docker pull "$VLLM_IMAGE"
+
+echo "== 2/3 model: $VLLM_MODEL_ID @ $VLLM_MODEL_REVISION -> $MODEL_DIR (resumable)"
+mkdir -p "$MODEL_DIR"
+avail_gib=$(df -BG --output=avail "$MODEL_DIR" | tail -1 | tr -dc 0-9)
+if [ "$avail_gib" -lt 100 ] && [ ! -f "$MODEL_DIR/ONE_SPARK_REVISION" ]; then
+  echo "WARN: only ${avail_gib} GiB free on $(df --output=target "$MODEL_DIR" | tail -1); the model needs about 99 GiB" >&2
+fi
+"$HOME/.local/bin/mise" -C "$here" exec -- \
+  uvx --from 'huggingface_hub==2.5.0' hf download "$VLLM_MODEL_ID" \
+  --revision "$VLLM_MODEL_REVISION" --local-dir "$MODEL_DIR"
+if find "$MODEL_DIR" -type f \( -name '*.incomplete' -o -name '*.part' \) -print -quit | grep -q .; then
+  echo "vllm-setup: incomplete download artifacts remain in $MODEL_DIR; rerun" >&2
+  exit 1
+fi
+printf '%s  %s\n' "$VLLM_MODEL_REVISION" "$VLLM_MODEL_ID" > "$MODEL_DIR/ONE_SPARK_REVISION"
+
+echo "== 3/3 restart service"
+if systemctl --user cat dev.mise.vllm >/dev/null 2>&1; then
+  systemctl --user reset-failed dev.mise.vllm 2>/dev/null || true
+  systemctl --user restart dev.mise.vllm
+  echo "started. API readiness takes several minutes: journalctl --user -u dev.mise.vllm -f"
+else
+  echo "service not installed yet; run: mise bootstrap"
+fi

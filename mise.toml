@@ -29,10 +29,9 @@ requires_tools = true
 
 [bootstrap.services.vllm]
 scope = "user"
-description = "vLLM OpenAI-compatible server (127.0.0.1:8001, NVIDIA GPU required)"
+description = "vLLM GLM-5.3-Flash EXL3 2.51bpw in Docker (127.0.0.1:8001, DGX Spark only)"
 command = "~/workdir/ai-stack/bin/vllm"
 restart = "on-failure"
-requires_tools = true
 
 [bootstrap.services.docling]
 scope = "user"
@@ -61,9 +60,13 @@ on_calendar = "*-*-* 03:30:00"
 persistent = true
 unit = "backup-open-webui"
 
-# idempotent: lets the user services start at boot without a login session
+# 何度実行しても安全。linger でログインなしでも user サービスを起動し、
+# DGX Spark では vLLM のイメージとモデル (約 9 + 99 GiB) を取得してサービスを再起動する
 [tasks.bootstrap]
-run = "loginctl enable-linger \"$USER\" || echo 'WARN: enable-linger failed; services only run while logged in'"
+run = [
+  "loginctl enable-linger \"$USER\" || echo 'WARN: enable-linger failed; services only run while logged in'",
+  "bin/vllm-setup --if-spark",
+]
 
 [tasks.searxng]
 description = "Run SearXNG in the foreground"
@@ -78,8 +81,12 @@ description = "Run Open Terminal in the foreground"
 run = "bin/open-terminal"
 
 [tasks.vllm]
-description = "Run vLLM in the foreground"
+description = "Run vLLM in the foreground (DGX Spark only)"
 run = "bin/vllm"
+
+[tasks."vllm:setup"]
+description = "Pull the vLLM image and download the model, then restart vLLM (DGX Spark only; ~9 + 99 GiB, resumable)"
+run = "bin/vllm-setup"
 
 [tasks.docling]
 description = "Run Docling Serve in the foreground"

@@ -1,27 +1,57 @@
-#!/bin/sh
-set -eu
+#!/usr/bin/env bash
+set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 cd "$HOME"
 
-if ! command -v nvidia-smi >/dev/null 2>&1 || ! nvidia-smi -L >/dev/null 2>&1; then
-  echo "vllm: NVIDIA GPU not found; not starting" >&2
+# shellcheck source=bin/_vllm_env
+. "$here/bin/_vllm_env"
+
+# DGX Spark (aarch64 / GB10) 専用。それ以外では何もしない (終了コード0)
+if ! is_spark; then
+  echo "vllm: DGX Spark (aarch64 / GB10) required; not starting on this host" >&2
   exit 0
 fi
 
-# モデルなどの上書き: ~/.config/ai-stack/vllm.env に VLLM_MODEL=... のように書く
-env_file="${XDG_CONFIG_HOME:-$HOME/.config}/ai-stack/vllm.env"
-if [ -f "$env_file" ]; then
-  . "$env_file"
-fi
+docker info >/dev/null 2>&1 || { echo "vllm: docker is not usable by $USER (see README)" >&2; exit 1; }
+[ -f "$MODEL_DIR/model.safetensors.index.json" ] || { echo "vllm: model missing at $MODEL_DIR; run: mise run vllm:setup" >&2; exit 1; }
+docker image inspect "$VLLM_IMAGE" >/dev/null 2>&1 || { echo "vllm: image missing; run: mise run vllm:setup" >&2; exit 1; }
 
 VLLM_API_KEY=$("$here/bin/_secret" vllm.key)
 export VLLM_API_KEY
 
-# VLLM_EXTRA_ARGS は意図的に単語分割する
-# shellcheck disable=SC2086
-exec "$HOME/.local/bin/mise" -C "$here" exec -- \
-  uvx --python 3.12 vllm@0.34.0 serve "${VLLM_MODEL:-openai/gpt-oss-20b}" \
-  --host 127.0.0.1 --port 8001 \
-  --max-model-len "${VLLM_MAX_MODEL_LEN:--1}" \
-  --gpu-memory-utilization "${VLLM_GPU_UTIL:-0.90}" \
-  ${VLLM_EXTRA_ARGS:-}
+mkdir -p "$VLLM_CACHE_DIR"/{vllm,triton,tilelang,torchinductor}
+docker rm -f "$VLLM_CONTAINER" >/dev/null 2>&1 || true
+
+# フォアグラウンドで実行し、systemd が監視・停止する (SIGTERM はコンテナへ転送される)
+# 実行時の環境変数は one-spark の start.sh (general23) と同じ
+exec docker run --rm --name "$VLLM_CONTAINER" --gpus all --network host --ipc=host \
+  --shm-size 32g --stop-timeout 30 --cap-add IPC_LOCK \
+  --ulimit memlock=-1 --ulimit stack=67108864 \
+  --add-host "$(hostname):127.0.1.1" \
+  -e GLOO_SOCKET_IFNAME=lo \
+  -e VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0 \
+  -e TORCH_CUDA_ARCH_LIST=12.1a \
+  -e FLASHINFER_CUDA_ARCH_LIST=12.1a \
+  -e CUTE_DSL_ARCH=sm_121a \
+  -e EXL3_FUSED_MOE=1 \
+  -e EXL3_MOE_ROW_TILE=0 \
+  -e EXL3_TEMP_ROWS_FUSED=128 \
+  -e EXL3_FAT_SORTED=0 \
+  -e EXL3_FAT_BATCHED=0 \
+  -e EXL3_FAT_KERNEL=1 \
+  -e GLM53_SUPPRESS_STOPS_IN_REASONING=1 \
+  -e GLM53_MIXED_PREFILL_CHUNK=skip \
+  -e GLM53_INDEXER_WORKSPACE=stock \
+  -e GLM53_SPINWAIT_MS=stock \
+  -e VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1800 \
+  -e VLLM_NO_USAGE_STATS=1 -e DO_NOT_TRACK=1 \
+  -e VLLM_API_KEY \
+  -e VLLM_SERVED_NAME -e VLLM_MAX_MODEL_LEN -e VLLM_GPU_UTIL -e VLLM_MAX_NUM_SEQS \
+  -e VLLM_MAX_BATCHED_TOKENS -e VLLM_SPEC -e VLLM_SPEC_TOKENS \
+  -v "$MODEL_DIR:/model:ro" \
+  -v "$here/bin/vllm-serve:/serve.sh:ro" \
+  -v "$VLLM_CACHE_DIR/vllm:/root/.cache/vllm" \
+  -v "$VLLM_CACHE_DIR/triton:/root/.triton/cache" \
+  -v "$VLLM_CACHE_DIR/tilelang:/root/.tilelang/cache" \
+  -v "$VLLM_CACHE_DIR/torchinductor:/tmp/torchinductor_root" \
+  --entrypoint bash "$VLLM_IMAGE" /serve.sh
