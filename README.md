@@ -7,7 +7,7 @@ SearXNG / Open WebUI / Open Terminal を、sudo なし・mise と Nix だけで�
 | SearXNG | http://127.0.0.1:8888 | Nix (`nixpkgs#searxng`) |
 | Open WebUI | http://127.0.0.1:8080 | `uvx open-webui@0.13.5` |
 | Open Terminal | http://127.0.0.1:8000 | `uvx open-terminal@0.18.9` |
-| vLLM | http://127.0.0.1:8001/v1 | GLM-5.3-Flash Uncensored EXL3 2.51bpw (Docker, one-spark イメージ)。**DGX Spark 専用**。Open WebUI の LLM 基盤 |
+| vLLM | http://127.0.0.1:8001/v1 | GLM-5.3-Flash Uncensored EXL3 2.51bpw (one-spark のランタイムをネイティブ実行)。**DGX Spark 専用**。Open WebUI の LLM 基盤 |
 | Docling Serve | http://127.0.0.1:5001 | `uvx docling-serve@1.41.0` (CPU 版 torch) |
 | Caddy | https://\<このマシンのIP\>:8443 | Nix (`nixpkgs#caddy`)。Open WebUI (`/`) と vLLM API (`/v1/*`) を LAN に公開 |
 
@@ -18,7 +18,7 @@ Open WebUI の LLM 基盤は vLLM (Ollama は使わない)。
 ## 前提
 
 - Linux (systemd), `git`, `curl`
-- vLLM を使う場合: DGX Spark (aarch64 / GB10) と Docker + NVIDIA Container Toolkit (DGX OS 標準)、`docker` グループへの所属。それ以外のマシンでは vLLM 関連は何もしない (他のサービスは通常どおり動く)。
+- vLLM を使う場合: DGX Spark (aarch64 / GB10) と CUDA 13 ツールキット・gcc (どちらも DGX OS 標準)。それ以外のマシンでは vLLM 関連は何もしない (他のサービスは通常どおり動く)。
 - Nix 2.24 以上 (`nix-command` と `flakes` が有効)
 
 Nix の experimental features が無効だと `mise bootstrap` が
@@ -87,23 +87,23 @@ curl -s http://127.0.0.1:8000/health
 
 ## vLLM (DGX Spark 専用)
 
-Open WebUI の LLM 基盤。**DGX Spark (aarch64 / GB10, 統一メモリ 128GB) でのみ動く**。それ以外のマシンでは `bin/vllm` と `bin/vllm-setup --if-spark` が何もせず終了するので、同じ `mise bootstrap` を全マシンで使える。
+Open WebUI の LLM 基盤。他のサービスと同じく、systemd user サービス `dev.mise.vllm` がネイティブのプロセスとして起動する (Docker は使わない)。**DGX Spark (aarch64 / GB10, 統一メモリ 128GB) でのみ動く**。それ以外のマシンでは `bin/vllm` と `bin/vllm-setup --if-spark` が何もせず終了するので、同じ `mise bootstrap` を全マシンで使える。
 
 | 項目 | 内容 |
 |---|---|
 | モデル | [`MikeRoz/GLM-5.3-Flash-Uncensored-2.51bpw-h6-exl3`](https://huggingface.co/MikeRoz/GLM-5.3-Flash-Uncensored-2.51bpw-h6-exl3) リビジョン `d6eb7f5` (約 98 GiB, MIT)。元は `orcarouter/GLM-5.3-Flash-Uncensored-FP8` (重み自体で検閲を外した版) |
 | 形式 | 全層 EXL3 (`codebook=mul1`, 2.51bpw, head 6bit, vision 6bit, MTP 4bit) |
-| ランタイム | [Public-Bytes/glm-5.3-one-spark](https://github.com/Public-Bytes/glm-5.3-one-spark) の公開イメージ `ghcr.io/gitcommit90/glm-5.3-one-spark` (general23, arm64) をダイジェストで固定。vLLM の GLM-5.3 ビルドに全層 EXL3 / `mul1` / vision EXL3 の対応を加えたもの (MIT AND Apache-2.0) |
-| 起動 | systemd user サービス `dev.mise.vllm` が `docker run` をフォアグラウンドで実行 (`bin/vllm`)。コンテナ内の起動スクリプトは `bin/vllm-serve` |
+| ランタイム | [Public-Bytes/glm-5.3-one-spark](https://github.com/Public-Bytes/glm-5.3-one-spark) の公開イメージ (general23, arm64, ダイジェスト固定) から、**パッチ適用済みの Python パッケージ一式だけを取り出して** venv から使う。取り出しは Nix の `crane` で行い、Docker デーモンは不要 |
+| 実行 | `bin/vllm` が venv の Python 3.12 で vLLM を起動 (起動引数と環境変数は one-spark の `start.sh` / `serve-one-spark.sh` と同じ) |
 | 既定設定 | TP=1, FP8 KV, `max-model-len 65536`, `max-num-seqs 2`, `gpu-memory-utilization 0.90`, 投機的デコードなし |
 
-**素の vLLM (`pip install vllm` / `uvx vllm`) では動かない。** EXL3 量子化と Glm5Next アーキテクチャはこのイメージにしか無い。
+**素の vLLM (`pip install vllm` / `uvx vllm`) では動かない。** GLM-5.3 (Glm5Next) と全層 EXL3 を読める vLLM は、one-spark のビルドにしか無い。そのベースの vLLM はローカルビルドで、公開 wheel もソースのコミットも特定できないため、ソースからは再現できない。そこでイメージ内のファイルをそのまま使っている。
 
 ### 前提 (DGX Spark)
 
-- Docker と NVIDIA Container Toolkit (DGX OS に標準で入っている)
-- 実行ユーザーが `docker` グループに属していること (`docker info` が sudo なしで通る)
-- 空きディスク約 110 GiB (モデル 98 GiB + イメージ 9 GiB)
+- CUDA 13 ツールキット (`/usr/local/cuda`。DGX OS 標準。FlashInfer の JIT コンパイルに `nvcc` を使う)
+- `gcc` (Triton の実行時コンパイル。DGX OS 標準)
+- 空きディスク約 130 GiB (モデル 98 GiB + 取り出したランタイム)
 
 ### セットアップ
 
@@ -111,11 +111,20 @@ Open WebUI の LLM 基盤。**DGX Spark (aarch64 / GB10, 統一メモリ 128GB) 
 
 ```sh
 cd ~/workdir/ai-stack
-mise run vllm:setup          # イメージ取得 → モデル取得 (中断しても再実行で再開) → サービス再起動
+mise run vllm:setup
 journalctl --user -u dev.mise.vllm -f
 ```
 
-API が応答するまで数分かかる (one-spark の計測で約 3.5 分。2 回目以降は `~/.cache/ai-stack/vllm` のキャッシュで短くなる)。
+`vllm:setup` の中身:
+
+1. `crane export` でイメージを取得し、`/usr/local/lib/python3.12/dist-packages` と `/opt/glm53` だけを `~/.local/share/ai-stack/vllm-runtime/rootfs/` に展開 (約 9 GiB の取得。イメージが同じなら飛ばす)
+2. uv 管理の Python 3.12 で venv を作り、展開した dist-packages を `.pth` で読み込ませる
+3. one-spark がコンテナ起動時に毎回当てていたパッチ (動画プレースホルダ, GB10 の persistent_topk 無効化) を、展開先のパスに書き換えて一度だけ適用
+4. `torch` / `vllm` / `exllamav3_ext` の import と `exl3` の登録を確認
+5. モデルを `hf download` (中断しても再実行で再開)
+6. サービスを再起動
+
+API が応答するまで数分かかる (one-spark の計測で約 3.5 分)。
 
 ### 設定の変更
 
@@ -130,7 +139,7 @@ API が応答するまで数分かかる (one-spark の計測で約 3.5 分。2 
 | `VLLM_SPEC` | `none` | `mtp` で pack 同梱の MTP ヘッドによる投機的デコード (**未検証**) |
 | `VLLM_SPEC_TOKENS` | `1` | MTP の先読みトークン数 |
 | `VLLM_MODEL_ID` / `VLLM_MODEL_REVISION` | MikeRoz 2.51bpw | モデルを変える場合 (変更後は `mise run vllm:setup`) |
-| `VLLM_IMAGE` | general23 のダイジェスト | ランタイムを変える場合 |
+| `VLLM_IMAGE` | general23 のダイジェスト | ランタイムの取得元を変える場合 (変更後は `mise run vllm:setup`) |
 
 切り分け用の代替: one-spark が実測している構成そのものは `VLLM_MODEL_ID=turboderp/GLM-5.3-Flash-exl3` / `VLLM_MODEL_REVISION=51058cd551c7e570d87bd32a4adee720edce2349` (79 GiB, 検閲あり)。MikeRoz で起動しない場合に、ランタイムとモデルのどちらの問題かを判別できる。
 
@@ -146,7 +155,8 @@ curl -s http://127.0.0.1:8001/v1/chat/completions -H "Authorization: Bearer $KEY
 ### 注意
 
 - **メモリ**: 重みが 98 GiB と大きく、one-spark の 2.05bpw 構成 (79 GiB) より KV キャッシュが約 19 GiB 少ない (見積もりで約 5 GiB、7 万トークン前後)。起動時に `max_model_len` に対して KV が足りないと vLLM がエラーで止まるので、その場合は `VLLM_MAX_MODEL_LEN` を下げる。`VLLM_GPU_UTIL=0.90` で残る約 12 GiB を OS と他のサービス (Open WebUI, Docling, SearXNG, Caddy ほか) が使う。Docling の処理でメモリが逼迫したら、Docling を止めるか `VLLM_GPU_UTIL` を下げる。
-- **未検証 (このリポジトリの作成時点)**: 作成環境は x86 のため、Spark 上での起動・API 応答は確認していない。確認済みなのは、MikeRoz 2.51bpw のテンソル構成 (151,554 個) と設定の構造が one-spark の実測対象 (turboderp 2.05bpw) と完全に一致すること (違いはビット幅のみ)、イメージが匿名で取得でき arm64 であること、イメージ内に起動に必要なファイルがあることまで。
+- **コンテナとの違い**: one-spark はコンテナで `memlock` 無制限・`--ipc=host`・`shm 32g` を指定していた。ネイティブ実行ではホストの既定値になる。ピン留めメモリや共有メモリの不足が出た場合はここを疑う。
+- **未検証 (このリポジトリの作成時点)**: 作成環境は x86 のため、Spark 上での展開後の import・起動・API 応答は確認していない。確認済みなのは、MikeRoz 2.51bpw のテンソル構成と設定の構造が one-spark の実測対象 (turboderp 2.05bpw) と完全に一致すること (違いはビット幅のみ)、イメージが匿名で取得でき arm64 であることまで。
 - **投機的デコード**: one-spark は別モデル DFlash2 (CC BY-NC-ND 4.0, 非商用) を使っているが、ライセンスと追加ダウンロードを避けるため既定では使わない。その分デコードは one-spark の公表値より遅い。
 - **Open WebUI の接続設定**は永続設定のため、既存の `~/.open-webui/webui.db` がある場合は DB の値が優先される。管理画面 → 設定 → 接続 で、OpenAI API に `http://127.0.0.1:8001/v1` と `vllm.key` の値を設定し、Ollama API を無効にすること。DB の値を無視して常に環境変数を使いたい場合は `bin/open-webui` に `export ENABLE_PERSISTENT_CONFIG=false` を追加する (管理画面での設定変更は再起動で失われる)。
 - **以前の構成の残骸**: 以前の `vllm:setup` を実行した Spark には `~/venvs/glm53-exl3-local` と `~/.local/share/ai-stack/recipe` が残っている。もう使わないので削除してよい。

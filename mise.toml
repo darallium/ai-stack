@@ -6,6 +6,9 @@ uv = "0.13.10"
 [bootstrap.packages]
 "nix:searxng" = "latest"
 "nix:caddy" = "latest"
+# vLLM (DGX Spark): ランタイムの取り出し (Docker デーモン不要) と FlashInfer JIT 用
+"nix:crane" = "latest"
+"nix:ninja" = "latest"
 
 [bootstrap.services.searxng]
 scope = "user"
@@ -29,7 +32,7 @@ requires_tools = true
 
 [bootstrap.services.vllm]
 scope = "user"
-description = "vLLM GLM-5.3-Flash EXL3 2.51bpw in Docker (127.0.0.1:8001, DGX Spark only)"
+description = "vLLM GLM-5.3-Flash EXL3 2.51bpw (127.0.0.1:8001, DGX Spark only)"
 command = "~/workdir/ai-stack/bin/vllm"
 restart = "on-failure"
 
@@ -61,7 +64,7 @@ persistent = true
 unit = "backup-open-webui"
 
 # 何度実行しても安全。linger でログインなしでも user サービスを起動し、
-# DGX Spark では vLLM のイメージとモデル (約 9 + 99 GiB) を取得してサービスを再起動する
+# DGX Spark では vLLM のランタイムとモデル (約 9 + 99 GiB) を用意してサービスを再起動する
 [tasks.bootstrap]
 run = [
   "loginctl enable-linger \"$USER\" || echo 'WARN: enable-linger failed; services only run while logged in'",
@@ -85,7 +88,7 @@ description = "Run vLLM in the foreground (DGX Spark only)"
 run = "bin/vllm"
 
 [tasks."vllm:setup"]
-description = "Pull the vLLM image and download the model, then restart vLLM (DGX Spark only; ~9 + 99 GiB, resumable)"
+description = "Prepare the vLLM runtime and download the model, then restart vLLM (DGX Spark only; ~9 + 99 GiB)"
 run = "bin/vllm-setup"
 
 [tasks.docling]
