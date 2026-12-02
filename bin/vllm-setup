@@ -28,11 +28,18 @@ if [ -f "$VLLM_STAMP" ] && [ "$(cat "$VLLM_STAMP")" = "$VLLM_IMAGE" ] && [ -d "$
 else
   rm -f "$VLLM_STAMP"
   tmp="$VLLM_RUNTIME_DIR/rootfs.new"
-  rm -rf "$tmp"
-  mkdir -p "$tmp"
-  # レイヤーを重ねた最終状態のファイルシステムから、Python パッケージと one-spark の付属物だけを取り出す (約 9 GiB の取得)
-  "$crane" export --platform linux/arm64 "$VLLM_IMAGE" - \
-    | tar -x -C "$tmp" usr/local/lib/python3.12/dist-packages opt/glm53
+  # レイヤーを重ねた最終状態のファイルシステムから、Python パッケージと one-spark の付属物だけを取り出す (約 9 GiB の取得)。
+  # 4 GiB 超のレイヤーを一続きで読むため、途中で切れたら最初からやり直す
+  for attempt in 1 2 3; do
+    rm -rf "$tmp"
+    mkdir -p "$tmp"
+    if "$crane" export --platform linux/arm64 "$VLLM_IMAGE" - \
+      | tar -x -C "$tmp" usr/local/lib/python3.12/dist-packages opt/glm53; then
+      break
+    fi
+    echo "WARN: extraction attempt $attempt failed" >&2
+    [ "$attempt" -lt 3 ] || { echo "vllm-setup: could not extract the runtime" >&2; exit 1; }
+  done
   rm -rf "$VLLM_ROOTFS"
   mv "$tmp" "$VLLM_ROOTFS"
 fi
@@ -50,11 +57,17 @@ pth.write_text(f"import site; site.addsitedir({sys.argv[1]!r})\n")
 print("wrote", pth)
 PY
 
-echo "== 3/5 one-spark start-time patch (video placeholders, GB10 persistent_topk)"
+echo "== 3/5 patches (.pth paths, one-spark start-time patch, per-layer EXL3 K)"
+# イメージ内の .pth (nvidia_cutlass_dsl ほか) が絶対パスを含む場合に、展開先を指すよう書き換える
+for pth in "$VLLM_SITE"/*.pth; do
+  sed -i "s#/usr/local/lib/python3.12/dist-packages#$VLLM_SITE#g" "$pth"
+done
 # コンテナでは起動のたびに実行していたもの。ここでは展開先のパスに書き換えて一度だけ適用する (再適用しても安全)
 sed "s#/usr/local/lib/python3.12/dist-packages#$VLLM_SITE#g" \
   "$VLLM_ROOTFS/opt/glm53/patch_glm_video_placeholders.py" > "$VLLM_RUNTIME_DIR/patch_glm_video_placeholders.py"
 (cd "$VLLM_RUNTIME_DIR" && "$PY" patch_glm_video_placeholders.py)
+# MikeRoz 2.51bpw は K=2 と K=3 の層が混在する。one-spark は全層 int(bits)=2 で確保して読み込みに失敗するため直す
+"$PY" "$here/bin/_patch_exl3_per_layer_k.py" "$VLLM_SITE/vllm/model_executor/layers/quantization/exl3.py"
 
 echo "== 4/5 import check"
 "$PY" - <<'PY'

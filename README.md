@@ -103,7 +103,7 @@ Open WebUI の LLM 基盤。他のサービスと同じく、systemd user サー
 
 - CUDA 13 ツールキット (`/usr/local/cuda`。DGX OS 標準。FlashInfer の JIT コンパイルに `nvcc` を使う)
 - `gcc` (Triton の実行時コンパイル。DGX OS 標準)
-- 空きディスク約 130 GiB (モデル 98 GiB + 取り出したランタイム)
+- 空きディスク約 130 GiB (モデル 98 GiB + 取り出したランタイム 15 GiB + 作業領域)
 
 ### セットアップ
 
@@ -119,7 +119,10 @@ journalctl --user -u dev.mise.vllm -f
 
 1. `crane export` でイメージを取得し、`/usr/local/lib/python3.12/dist-packages` と `/opt/glm53` だけを `~/.local/share/ai-stack/vllm-runtime/rootfs/` に展開 (約 9 GiB の取得。イメージが同じなら飛ばす)
 2. uv 管理の Python 3.12 で venv を作り、展開した dist-packages を `.pth` で読み込ませる
-3. one-spark がコンテナ起動時に毎回当てていたパッチ (動画プレースホルダ, GB10 の persistent_topk 無効化) を、展開先のパスに書き換えて一度だけ適用
+3. パッチを当てる
+   - イメージ内の `.pth` が `/usr/local/lib/python3.12/dist-packages` を指していれば、展開先のパスに書き換える
+   - one-spark がコンテナ起動時に毎回当てていたパッチ (動画プレースホルダ, GB10 の persistent_topk 無効化) を、展開先のパスに書き換えて一度だけ適用
+   - `bin/_patch_exl3_per_layer_k.py`: ルーティング専門家の重み領域を、層ごとの実際のビット数 (K) で確保するよう EXL3 ローダーを修正。MikeRoz 2.51bpw は K=2 の層 (22) と K=3 の層 (20) が混在しており、one-spark のローダーは全層を `int(2.51)=2` で確保するため、そのままだと `EXL3 load shape mismatch ... dest (128, 256, 32) != loaded (128, 256, 48)` で読み込みに失敗する。K は pack 同梱の `quantization_config.json` (tensor_storage) から取る。turboderp 2.05bpw (全層 K=2) では動作は変わらない
 4. `torch` / `vllm` / `exllamav3_ext` の import と `exl3` の登録を確認
 5. モデルを `hf download` (中断しても再実行で再開)
 6. サービスを再起動
@@ -136,8 +139,6 @@ API が応答するまで数分かかる (one-spark の計測で約 3.5 分)。
 | `VLLM_MAX_NUM_SEQS` | `2` | 同時に処理するリクエスト数 |
 | `VLLM_GPU_UTIL` | `0.90` | 統一メモリのうち vLLM に割り当てる割合 |
 | `VLLM_MAX_BATCHED_TOKENS` | `7168` | 1 ステップで処理するトークン数 |
-| `VLLM_SPEC` | `none` | `mtp` で pack 同梱の MTP ヘッドによる投機的デコード (**未検証**) |
-| `VLLM_SPEC_TOKENS` | `1` | MTP の先読みトークン数 |
 | `VLLM_MODEL_ID` / `VLLM_MODEL_REVISION` | MikeRoz 2.51bpw | モデルを変える場合 (変更後は `mise run vllm:setup`) |
 | `VLLM_IMAGE` | general23 のダイジェスト | ランタイムの取得元を変える場合 (変更後は `mise run vllm:setup`) |
 
@@ -156,8 +157,8 @@ curl -s http://127.0.0.1:8001/v1/chat/completions -H "Authorization: Bearer $KEY
 
 - **メモリ**: 重みが 98 GiB と大きく、one-spark の 2.05bpw 構成 (79 GiB) より KV キャッシュが約 19 GiB 少ない (見積もりで約 5 GiB、7 万トークン前後)。起動時に `max_model_len` に対して KV が足りないと vLLM がエラーで止まるので、その場合は `VLLM_MAX_MODEL_LEN` を下げる。`VLLM_GPU_UTIL=0.90` で残る約 12 GiB を OS と他のサービス (Open WebUI, Docling, SearXNG, Caddy ほか) が使う。Docling の処理でメモリが逼迫したら、Docling を止めるか `VLLM_GPU_UTIL` を下げる。
 - **コンテナとの違い**: one-spark はコンテナで `memlock` 無制限・`--ipc=host`・`shm 32g` を指定していた。ネイティブ実行ではホストの既定値になる。ピン留めメモリや共有メモリの不足が出た場合はここを疑う。
-- **未検証 (このリポジトリの作成時点)**: 作成環境は x86 のため、Spark 上での展開後の import・起動・API 応答は確認していない。確認済みなのは、MikeRoz 2.51bpw のテンソル構成と設定の構造が one-spark の実測対象 (turboderp 2.05bpw) と完全に一致すること (違いはビット幅のみ)、イメージが匿名で取得でき arm64 であることまで。
-- **投機的デコード**: one-spark は別モデル DFlash2 (CC BY-NC-ND 4.0, 非商用) を使っているが、ライセンスと追加ダウンロードを避けるため既定では使わない。その分デコードは one-spark の公表値より遅い。
+- **検証状況**: 同じランタイムをコンテナで動かした Spark 上の試行で、パッチ適用・アテンションバックエンドの選択・重みの読み込み開始までは成功し、層ごとの K の不一致で失敗することを確認した (上記のパッチで対処)。パッチ後の読み込み・推論、およびネイティブ実行 (venv) での起動は未確認。K=3 の層で融合 MoE カーネルが使われるかも未確認 (使えない場合はより遅い経路に切り替わる)。
+- **投機的デコード**: 使わない。one-spark は別モデル DFlash2 (CC BY-NC-ND 4.0, 非商用) を使っているが、ライセンスと追加ダウンロードを避けるため入れていない。MikeRoz の pack 同梱の MTP ヘッド (45 層目) は ledger に記録がなくローダーが扱えないため、MTP も使えない。その分デコードは one-spark の公表値より遅い。
 - **Open WebUI の接続設定**は永続設定のため、既存の `~/.open-webui/webui.db` がある場合は DB の値が優先される。管理画面 → 設定 → 接続 で、OpenAI API に `http://127.0.0.1:8001/v1` と `vllm.key` の値を設定し、Ollama API を無効にすること。DB の値を無視して常に環境変数を使いたい場合は `bin/open-webui` に `export ENABLE_PERSISTENT_CONFIG=false` を追加する (管理画面での設定変更は再起動で失われる)。
 - **以前の構成の残骸**: 以前の `vllm:setup` を実行した Spark には `~/venvs/glm53-exl3-local` と `~/.local/share/ai-stack/recipe` が残っている。もう使わないので削除してよい。
 

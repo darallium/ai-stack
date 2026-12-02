@@ -55,11 +55,6 @@ args=(
   --limit-mm-per-prompt '{"image":2,"video":0}' --skip-mm-profiling
   --cudagraph-capture-sizes 1 2 4 8 16 24 32
 )
-case "$VLLM_SPEC" in
-  none) ;;
-  mtp) args+=(--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":${VLLM_SPEC_TOKENS}}") ;;
-  *) echo "vllm: VLLM_SPEC must be none or mtp" >&2; exit 2 ;;
-esac
 
 # 取り出した dist-packages には console script が無いので、CLI の main を直接呼ぶ
 exec "$VLLM_VENV/bin/python" -c \
