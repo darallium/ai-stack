@@ -3,5 +3,7 @@ set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 cd "$HOME"
 # CPU 版 torch (CUDA 版は数GBあり、aarch64 でも安定して動く)
+# picture_description_api (bin/vlm の Qwen3-VL, DOCLING_PARAMS 経由) など外部APIへの接続を許可する
+export DOCLING_SERVE_ENABLE_REMOTE_SERVICES=true
 exec "$HOME/.local/bin/mise" -C "$here" exec -- \
   uvx --torch-backend cpu docling-serve@1.41.0 run --host 127.0.0.1 --port 5001

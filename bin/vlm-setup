@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# DGX Spark 上で Qwen3-VL-8B-Instruct 用の vLLM ランタイムを用意する (何度実行しても安全)。
+# GLM/Qwen (bin/vllm-setup) と違い EXL3 量子化や特殊パッチは不要。標準の vllm パッケージだけで動く。
+# モデル自体は bin/vlm の初回起動時に vLLM が Hugging Face から自動ダウンロードする。
+#   --if-spark  Spark 以外では何もせず成功する (mise bootstrap から呼ぶため)
+set -euo pipefail
+here=$(cd "$(dirname "$0")/.." && pwd)
+cd "$HOME"
+
+# shellcheck source=bin/_vlm_env
+. "$here/bin/_vlm_env"
+
+if ! is_spark; then
+  if [ "${1:-}" = --if-spark ]; then
+    echo "vlm-setup: not a DGX Spark; skipping"
+    exit 0
+  fi
+  echo "vlm-setup: DGX Spark (aarch64 / GB10) only" >&2
+  exit 1
+fi
+
+mise="$HOME/.local/bin/mise"
+
+echo "== vlm 1/2 venv (Python 3.12, uv managed) + vllm==$VLM_VLLM_VERSION"
+[ -x "$VLM_VENV/bin/python" ] || "$mise" -C "$here" exec -- uv venv --managed-python --python 3.12 "$VLM_VENV"
+"$mise" -C "$here" exec -- uv pip install --python "$VLM_VENV/bin/python" "vllm==$VLM_VLLM_VERSION"
+
+echo "== vlm 2/2 import check"
+"$VLM_VENV/bin/python" - <<'PY'
+import torch, vllm
+print("torch", torch.__version__, "| vllm", vllm.__version__, "| gpu", torch.cuda.get_device_name(0))
+PY
+
+echo "== service"
+if ! systemctl --user cat dev.mise.vlm >/dev/null 2>&1; then
+  echo "service not installed yet; run: mise bootstrap"
+elif ! systemctl --user is-active --quiet dev.mise.vlm; then
+  systemctl --user reset-failed dev.mise.vlm 2>/dev/null || true
+  systemctl --user restart dev.mise.vlm
+  echo "restarted. モデルのダウンロードが入るため初回は数分かかる: journalctl --user -u dev.mise.vlm -f"
+else
+  echo "already running; restart manually if you changed VLM_* in $cfg_dir/vlm.env: systemctl --user restart dev.mise.vlm"
+fi

@@ -1,0 +1,38 @@
+# shellcheck shell=bash disable=SC2034
+# bin/vlm, bin/vlm-setup から source される (ここで定義する変数はそちらで使う)。
+# bin/_vllm_env (GLM/Qwen プロファイル切替、dev.mise.vllm 用) とは完全に独立している。
+# これにより VLLM_PROFILE の切り替えなど GLM/Qwen 側の操作が Qwen3-VL (dev.mise.vlm) に影響しない。
+# 上書きは ~/.config/ai-stack/vlm.env に書く
+cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/ai-stack"
+data_dir="${XDG_DATA_HOME:-$HOME/.local/share}/ai-stack"
+
+if [ -f "$cfg_dir/vlm.env" ]; then
+  set -a
+  # shellcheck source=/dev/null
+  . "$cfg_dir/vlm.env"
+  set +a
+fi
+
+if [ -z "${HF_TOKEN:-}" ] && [ -s "$cfg_dir/hf.token" ]; then
+  HF_TOKEN=$(cat "$cfg_dir/hf.token")
+  export HF_TOKEN
+fi
+
+export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
+
+# Qwen3-VL-8B-Instruct: Docling の picture_description_api (DOCLING_PARAMS 経由) が画像・グラフの説明に呼ぶ。
+# 標準の vllm パッケージで動く通常の dense モデルで、EXL3 量子化や vllm-exl3 パッチは不要
+VLM_RUNTIME_DIR="${VLM_RUNTIME_DIR:-$data_dir/vllm-vlm-runtime}"
+VLM_VENV="$VLM_RUNTIME_DIR/venv"
+# GLM/Qwen の bin/vllm-setup が GB10 で動作確認している vllm バージョンに合わせている
+VLM_VLLM_VERSION="${VLM_VLLM_VERSION:-0.29.0}"
+VLM_MODEL_ID="${VLM_MODEL_ID:-Qwen/Qwen3-VL-8B-Instruct}"
+VLM_SERVED_NAME="${VLM_SERVED_NAME:-Qwen3-VL-8B-Instruct}"
+VLM_PORT="${VLM_PORT:-8002}"
+VLM_MAX_MODEL_LEN="${VLM_MAX_MODEL_LEN:-32768}"
+VLM_GPU_UTIL="${VLM_GPU_UTIL:-0.90}"
+
+is_spark() {
+  [ "$(uname -m)" = aarch64 ] \
+    && nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | grep -qi 'GB10'
+}
