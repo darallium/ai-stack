@@ -8,7 +8,7 @@ export DOCLING_SERVE_ENABLE_REMOTE_SERVICES=true
 # 複数ファイル/複数ページの変換を並列処理する (既定2workers)。share_models=true でワーカーごとに
 # モデルを複製しない (false だとワーカー数倍のメモリを使う)。UVICORN_WORKERS は 1 のまま
 # (local engine は複数 uvicorn worker だと非同期タスクが 404 になる既知の問題がある)
-export DOCLING_SERVE_ENG_LOC_NUM_WORKERS=4
+export DOCLING_SERVE_ENG_LOC_NUM_WORKERS=8
 export DOCLING_SERVE_ENG_LOC_SHARE_MODELS=true
 exec "$HOME/.local/bin/mise" -C "$here" exec -- \
   uvx --torch-backend cpu --with easyocr docling-serve@1.41.0 run --host 127.0.0.1 --port 5001
