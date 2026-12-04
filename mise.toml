@@ -23,13 +23,6 @@ command = "~/workdir/ai-stack/bin/open-webui"
 restart = "on-failure"
 requires_tools = true
 
-[bootstrap.services.open-terminal]
-scope = "user"
-description = "Open Terminal API (127.0.0.1:8000)"
-command = "~/workdir/ai-stack/bin/open-terminal"
-restart = "on-failure"
-requires_tools = true
-
 [bootstrap.services.vllm]
 scope = "user"
 description = "vLLM GLM-5.3-Flash / Qwen3.8-Flash-Next EXL3, VLLM_PROFILE in vllm.env (127.0.0.1:8001, DGX Spark only)"
@@ -42,6 +35,12 @@ description = "Docling Serve (127.0.0.1:5001)"
 command = "~/workdir/ai-stack/bin/docling"
 restart = "on-failure"
 requires_tools = true
+
+[bootstrap.services.vlm]
+scope = "user"
+description = "vLLM Qwen3-VL-8B-Instruct for Docling picture descriptions (127.0.0.1:8002, DGX Spark only)"
+command = "~/workdir/ai-stack/bin/vlm"
+restart = "on-failure"
 
 [bootstrap.services.caddy]
 scope = "user"
@@ -65,11 +64,13 @@ unit = "backup-open-webui"
 
 # 何度実行しても安全。linger でログインなしでも user サービスを起動し、
 # DGX Spark では vLLM の 2 プロファイル分のランタイムとモデル (GLM 約 9 + 98 GiB, Qwen 約 10 + 68 GiB) を用意する
-# (起動中のプロファイルに変更があったとき、またはサービスが止まっているときだけ再起動)
+# (起動中のプロファイルに変更があったとき、またはサービスが止まっているときだけ再起動)。
+# Qwen3-VL (Docling の画像説明用、常時起動、約 17 GiB) は dev.mise.vllm とは独立に別途用意・起動する
 [tasks.bootstrap]
 run = [
   "loginctl enable-linger \"$USER\" || echo 'WARN: enable-linger failed; services only run while logged in'",
   "bin/vllm-setup --if-spark",
+  "bin/vlm-setup --if-spark",
 ]
 
 [tasks.searxng]
@@ -80,9 +81,13 @@ run = "bin/searxng"
 description = "Run Open WebUI in the foreground"
 run = "bin/open-webui"
 
-[tasks.open-terminal]
-description = "Run Open Terminal in the foreground"
-run = "bin/open-terminal"
+[tasks.terminal-bridge]
+description = "Run the fail-closed terminal bridge (requires operator configuration)"
+run = "bin/terminal-bridge"
+
+[tasks."terminal:test"]
+description = "Test the terminal bridge without a real VM"
+run = "uv run --locked --group dev pytest -q"
 
 [tasks.vllm]
 description = "Run vLLM in the foreground (DGX Spark only)"
@@ -91,6 +96,14 @@ run = "bin/vllm"
 [tasks."vllm:setup"]
 description = "Prepare the vLLM runtimes and models for all profiles (glm, qwen), restarting vLLM only if needed (DGX Spark only)"
 run = "bin/vllm-setup"
+
+[tasks.vlm]
+description = "Run the Qwen3-VL vision model in the foreground (DGX Spark only)"
+run = "bin/vlm"
+
+[tasks."vlm:setup"]
+description = "Prepare the Qwen3-VL vLLM runtime for Docling picture descriptions, restarting it only if needed (DGX Spark only)"
+run = "bin/vlm-setup"
 
 [tasks.docling]
 description = "Run Docling Serve in the foreground"
@@ -106,4 +119,4 @@ run = "bin/backup-open-webui"
 
 [tasks.status]
 description = "Show daemon and timer state"
-run = "systemctl --user --no-pager status dev.mise.searxng dev.mise.open-webui dev.mise.open-terminal dev.mise.vllm dev.mise.docling dev.mise.caddy; systemctl --user list-timers --no-pager dev.mise.backup-open-webui-daily.timer"
+run = "systemctl --user --no-pager status dev.mise.searxng dev.mise.open-webui dev.mise.vllm dev.mise.vlm dev.mise.docling dev.mise.caddy; systemctl --user list-timers --no-pager dev.mise.backup-open-webui-daily.timer"

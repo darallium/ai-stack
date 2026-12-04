@@ -49,7 +49,9 @@ QWEN_MODEL_REVISION="${QWEN_MODEL_REVISION:-efdfd76a78b46d95c3af36691e5bbdbbf87e
 QWEN_MODEL_DIR="${QWEN_MODEL_DIR:-$HOME/models/$(basename "$QWEN_MODEL_ID")}"
 # vLLM はダウンロードしたパックを書き換えずに作ったビューから読む (bin/_qwen_pack_view.py)
 QWEN_VIEW_DIR="$QWEN_MODEL_DIR.vllm"
-QWEN_VIEW_ID="$QWEN_MODEL_REVISION vllm-exl3@$QWEN_PLUGIN_REV"
+# 末尾の view<N> はビューの作り方の版。_qwen_pack_view.py を変えたら上げる (既存のビューが作り直される)
+#   view2: lm_head の K を language_model.lm_head でも引けるようにした
+QWEN_VIEW_ID="$QWEN_MODEL_REVISION vllm-exl3@$QWEN_PLUGIN_REV view2"
 
 # 起動設定。優先順位は VLLM_* (起動中のプロファイルに効く) > GLM_* / QWEN_* > 既定値
 _qwen_spec='{"method":"mtp","num_speculative_tokens":3}'

@@ -72,6 +72,29 @@ def write_filtered(src: Path, dst: Path, drop: set[str]) -> None:
     print(f"deduplicated {src.name}: dropped {len(drop)} tensor(s) that the index maps to another file")
 
 
+def alias_lm_head(cfg_path: Path) -> None:
+    """lm_head の K を、vLLM 側の名前 language_model.lm_head でも引けるようにする。
+
+    qwen_pack_config.py は dense linear の K をパック内の名前で記録し、model.language_model.* などの
+    接頭辞だけを vLLM 側の名前に読み替える。トップレベルの lm_head は読み替えられないので、vLLM の
+    language_model.lm_head は既定の K (dense linear で最も多い K) で確保される。turboderp のパックは
+    lm_head も既定と同じ K なので問題にならないが、HermiHg-MTP 版は lm_head が K=5 (head_bits 5)、
+    既定が K=4 のため `EXL3 linear load shape mismatch ... dest (160, 15520, 64) != loaded (160, 15520, 80)`
+    で読み込みが止まる。MTP 側の lm_head は vLLM でも lm_head という名前なので、そのままでよい。
+    """
+    cfg = json.loads(cfg_path.read_text())
+    holders = [cfg, cfg.get("text_config") or {}]
+    added = 0
+    for holder in holders:
+        layers = ((holder.get("quantization_config") or {}).get("non_routed_exl3") or {}).get("layers")
+        if layers and "lm_head" in layers and "language_model.lm_head" not in layers:
+            layers["language_model.lm_head"] = dict(layers["lm_head"])
+            added += 1
+    if added:
+        cfg_path.write_text(json.dumps(cfg, indent=2))
+        print(f"lm_head: added language_model.lm_head alias (bits={cfg['quantization_config']['non_routed_exl3']['layers']['lm_head']['bits']})")
+
+
 def main() -> None:
     pack, view, tools, stamp = Path(sys.argv[1]).resolve(), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4]
     if view.resolve() == pack:
@@ -97,6 +120,7 @@ def main() -> None:
     py = [sys.executable, "-I"]
     subprocess.run([*py, str(tools / "qwen_pack_scan.py"), str(tmp)], check=True)
     subprocess.run([*py, str(tools / "qwen_pack_config.py"), str(tmp)], check=True)
+    alias_lm_head(tmp / "config.json")
     subprocess.run([*py, str(tools / "regenerate_safetensors_index.py"), str(tmp)], check=True)
     (tmp / "VIEW").write_text(stamp)
 
