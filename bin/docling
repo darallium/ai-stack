@@ -6,4 +6,4 @@ cd "$HOME"
 # picture_description_api (bin/vlm の Qwen3-VL, DOCLING_PARAMS 経由) など外部APIへの接続を許可する
 export DOCLING_SERVE_ENABLE_REMOTE_SERVICES=true
 exec "$HOME/.local/bin/mise" -C "$here" exec -- \
-  uvx --torch-backend cpu docling-serve@1.41.0 run --host 127.0.0.1 --port 5001
+  uvx --torch-backend cpu --with easyocr docling-serve@1.41.0 run --host 127.0.0.1 --port 5001
