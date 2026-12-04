@@ -152,7 +152,7 @@ mise run vllm:setup
 7. モデルを `hf download` (約 68 GiB。再開可)
 8. `bin/_qwen_pack_view.py` で vLLM 用のビュー `~/models/<モデル名>.vllm/` を作る (下記)
 
-**ビューを作る理由**: vllm-exl3 はパックの `config.json` と `model.safetensors.index.json` を書き換えて読む前提だが、ダウンロードしたパックはそのまま残したい (再ダウンロードの検証や、veloGB10 / exllamav3 からも使えるように)。そこでビューにはパックへのシンボリックリンクと設定のコピーを置き、vllm-exl3 のツール (パックの走査 → `quantization_config` の書き換え → index の再生成) をビューに対して実行する。加えてこのパックは MTP ヘッドの 59 テンソルを `model-00007` と `zz_mtp_head_hermihg.safetensors` の両方に持ち、元の index で後者を選ばせている。vLLM は index ではなくファイル内の全テンソルを読み、index 再生成ツールも重複を拒否するので、`model-00007` だけは重複分を除いたコピー (3.7 GiB) をビューに作る。
+**ビューを作る理由**: vllm-exl3 はパックの `config.json` と `model.safetensors.index.json` を書き換えて読む前提だが、ダウンロードしたパックはそのまま残したい (再ダウンロードの検証や、veloGB10 / exllamav3 からも使えるように)。そこでビューにはパックへのシンボリックリンクと設定のコピーを置き、vllm-exl3 のツール (パックの走査 → `quantization_config` の書き換え → index の再生成) をビューに対して実行する。加えてこのパックは MTP ヘッドの 59 テンソルを `model-00007` と `zz_mtp_head_hermihg.safetensors` の両方に持ち、元の index で後者を選ばせている。vLLM は index ではなくファイル内の全テンソルを読み、index 再生成ツールも重複を拒否するので、`model-00007` だけは重複分を除いたコピー (3.7 GiB) をビューに作る。もう 1 点、vllm-exl3 のツールは lm_head のビット数をパック内の名前 `lm_head` でしか記録しないため、vLLM 側の名前 `language_model.lm_head` では既定のビット数 (このパックでは 4) で確保されてしまう。このパックの lm_head は 5 ビットなので、ビューの設定に `language_model.lm_head` の行を足している (足さないと `EXL3 linear load shape mismatch ... dest (160, 15520, 64) != loaded (160, 15520, 80)` で読み込みが止まる)。
 
 ### 設定の変更
 
@@ -211,7 +211,7 @@ vLLM のログに出る `401 Unauthorized` は、キーなしのリクエスト�
 - **GLM の投機的デコード**: 使わない。one-spark は別モデル DFlash2 (CC BY-NC-ND 4.0, 非商用) を使っているが、ライセンスと追加ダウンロードを避けるため入れていない。MikeRoz の pack 同梱の MTP ヘッド (45 層目) は ledger に記録がなくローダーが扱えないため、MTP も使えない。その分デコードは one-spark の公表値より遅い。
 - **Qwen のメモリ**: レシピは別パック (重み 79 GiB) で `0.80` を計測し、`0.85` 超は不安定としている。このパックは n-gram 表が K=3 で小さく (約 18 GiB)、重みもディスク上で約 67 GiB なので、その分 KV に余裕がある。KV は BF16 のみ (`--kv-cache-dtype fp8` は QSA が受け付けない)。
 - **Qwen の MTP の限界**: プロンプトが 163,840 トークンを超えるとドラフトがすべて棄却され、MTP は約 21% の損になる (レシピの計測。原因は未解明)。既定の `max-model-len 131072` はその手前。もっと長い文脈を使うなら `QWEN_SPEC_CONFIG=none` にする。
-- **Qwen の検証状況**: Spark ではまだ起動していない。ランタイムの部品 (vLLM 0.29.0 + exllamav3 1.4.7 + vllm-exl3 `94c29ba` + パッチ 3 件) はレシピが Spark で計測した組み合わせで、パッチ 3 件が vLLM 0.29.0 のソースに当たること、aarch64 パッチが exllamav3 1.4.7 に当たること、ビューの生成がこのパックの全シャードのヘッダーで通ることは確認済み。一方、レシピが検証したのは turboderp のパックで、このパック固有の点 (n-gram 表 K=3、HermiHg ヘッドの K=8 / K=6 の層) は未検証。MTP ヘッドの読み込みで失敗する場合は、まず `QWEN_SPEC_CONFIG=none` で本体だけ起動できるか確かめる。
+- **Qwen の検証状況**: 2026-12-04 に Spark で起動を試し、ランタイムのビルド、ビューの作成、アーキテクチャの解決 (`Qwen4ExpForConditionalGeneration` / `Qwen4ExpMTP`) までは通った。重みの読み込みで lm_head のビット数の不一致 (上記) で止まったため、ビューの作り方を直した (`view2`)。その先 (読み込みの完了、MTP ヘッド、推論) はまだ確認していない。ランタイムの部品 (vLLM 0.29.0 + exllamav3 1.4.7 + vllm-exl3 `94c29ba` + パッチ 3 件) はレシピが Spark で計測した組み合わせで、パッチ 3 件が vLLM 0.29.0 のソースに当たること、aarch64 パッチが exllamav3 1.4.7 に当たること、ビューの生成がこのパックの全シャードのヘッダーで通ることは確認済み。一方、レシピが検証したのは turboderp のパックで、このパック固有の点 (n-gram 表 K=3、HermiHg ヘッドの K=8 / K=6 の層) は未検証。MTP ヘッドの読み込みで失敗する場合は、まず `QWEN_SPEC_CONFIG=none` で本体だけ起動できるか確かめる。
 - **Qwen のパックは veloGB10 向け**: 作者は主に [veloGB10](https://github.com/sf-stav/veloGB10) (別の推論エンジン) で試験・計測している。vLLM での計測値は公表されていない。
 - **ライセンス**: vllm-exl3 は AGPL-3.0。ここでは改変せずに使っている (vLLM 本体へのパッチはプラグイン同梱のもの)。改変してネットワーク越しに提供する場合はソース公開の義務が生じる。
 - **コンテナとの違い (GLM)**: one-spark はコンテナで `memlock` 無制限・`--ipc=host`・`shm 32g` を指定していた。ネイティブ実行ではホストの既定値になる。ピン留めメモリや共有メモリの不足が出た場合はここを疑う。
