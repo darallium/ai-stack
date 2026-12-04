@@ -12,7 +12,7 @@ LLM は DGX Spark 上の vLLM が提供します。Spark 以外でも Open WebUI
 | vLLM | `http://127.0.0.1:8001/v1` | OpenAI 互換の LLM API。DGX Spark 専用 |
 | SearXNG | `http://127.0.0.1:8888` | Open WebUI のウェブ検索 |
 | Docling Serve | `http://127.0.0.1:5001` | Open WebUI の文書抽出 |
-| Open Terminal | `http://127.0.0.1:8000` | API 経由のターミナル操作 |
+| Terminal API ブリッジ | `http://127.0.0.1:8000`（別途導入） | 会話専用 VM への転送。未検証の基盤では実行拒否 |
 | Caddy | `https://<ホストのIP>:8443` | Open WebUI と vLLM API の LAN 向け入口 |
 
 Open WebUI のバックアップは、systemd timer が毎日 03:30 に作成します。各サービスの起動定義は [`mise.toml`](mise.toml)、接続と起動引数は [`bin/`](bin/) にあります。
@@ -67,7 +67,6 @@ Caddy はセットアップ後、全インターフェースの 8443 番ポー�
 ```sh
 cd "$HOME/workdir/ai-stack"
 mise run status
-curl -fsS http://127.0.0.1:8000/health
 curl -fsS 'http://127.0.0.1:8888/search?q=test&format=json'
 ```
 
@@ -116,7 +115,7 @@ journalctl --user -u dev.mise.vllm -f
 | ウェブ検索 → SearXNG クエリ URL | `http://127.0.0.1:8888/search?q=<query>` |
 | ドキュメント → コンテンツ抽出エンジン | Docling（サーバー URL は `http://127.0.0.1:5001`） |
 
-Open Terminal の API キーは `~/.config/ai-stack/open-terminal.key` にあります。Open Terminal はコマンドを実行できるため、起動スクリプトはローカルホストだけで待ち受けます。
+ホスト上での Open Terminal 実行は無効化しました。既存の `dev.mise.open-terminal` が動いている場合は停止してください。ブリッジは `mise bootstrap` では自動起動しません。[導入・検証手順](docs/IMPLEMENTATION/terminal-api-operations.md)に従い、読取専用照合サービスと VM 基盤を別途用意します。Open WebUI 本体は改修しません。
 
 ## LAN 公開と認証
 
@@ -124,7 +123,7 @@ Caddy は `https://<ホストのIP>:8443/` を Open WebUI へ、`/v1/*` を vLLM
 
 Caddy の証明書は内部 CA が発行します。クライアントで証明書を信頼する場合は、ホストの `~/.local/share/caddy/pki/authorities/local/root.crt` をそのクライアントの信頼ストアへ登録してください。OpenAI 互換クライアントには `https://<ホストのIP>:8443/v1` を API のベース URL として設定します。
 
-Caddy 自体には追加の認証がありません。vLLM API には `~/.config/ai-stack/vllm.key` の Bearer キーが必要です。Open WebUI には管理者パスワードを設定し、不要ならサインアップを無効にしてください。SearXNG、Open Terminal、vLLM のシークレットは初回起動時に `~/.config/ai-stack/` に権限 0600 で生成されます。
+Caddy 自体には追加の認証がありません。vLLM API には `~/.config/ai-stack/vllm.key` の Bearer キーが必要です。Open WebUI には管理者パスワードを設定し、不要ならサインアップを無効にしてください。SearXNG、vLLM のシークレットは初回起動時に `~/.config/ai-stack/` に権限 0600 で生成されます。
 
 ## 日常の運用とバックアップ
 
