@@ -16,9 +16,10 @@ DOCLING_SERVE_CUSTOM_PICTURE_DESCRIPTION_PRESETS=$(printf '{"qwen3-vl":{"model_s
   "$VLM_SERVED_NAME" "$VLM_MODEL_ID" "$prompt" "$prompt" "$VLM_URL" "$VLM_API_KEY" "$VLM_SERVED_NAME")
 export DOCLING_SERVE_CUSTOM_PICTURE_DESCRIPTION_PRESETS
 export DOCLING_SERVE_DEFAULT_PICTURE_DESCRIPTION_PRESET=qwen3-vl
+export DOCLING_SERVE_ENG_LOC_NUM_WORKERS=1
+export PYTHONFAULTHANDLER=1
 # share_models を false にしないのは、ワーカー数倍のメモリを使うため。UVICORN_WORKERS を 1 から増やさないのは、
 # local engine では複数 uvicorn worker だと非同期タスクが 404 になる既知の問題があるため
-export DOCLING_SERVE_ENG_LOC_NUM_WORKERS=8
 export DOCLING_SERVE_ENG_LOC_SHARE_MODELS=true
 # CUDA 版 torch にしないのは、数 GB あるうえ CPU 版でも aarch64 で安定して動くため
 exec "$HOME/.local/bin/mise" -C "$here" exec -- \

@@ -28,7 +28,6 @@ VLM_VLLM_VERSION="${VLM_VLLM_VERSION:-0.29.0}"
 VLM_PORT="${VLM_PORT:-8002}"
 # bin/docling の接続先。VLM を別ホストへ退避したときは、Docling 側ホストの vlm.env でその URL に上書きする
 VLM_URL="${VLM_URL:-http://127.0.0.1:$VLM_PORT/v1/chat/completions}"
-VLM_MAX_MODEL_LEN="${VLM_MAX_MODEL_LEN:-32768}"
 
 is_spark() {
   [ "$(uname -m)" = aarch64 ] \
@@ -49,11 +48,13 @@ uses_remote_vlm() {
 if is_lan_offload; then
   VLM_MODEL_ID="${VLM_MODEL_ID:-Qwen/Qwen3-VL-4B-Instruct}"
   VLM_SERVED_NAME="${VLM_SERVED_NAME:-Qwen3-VL-4B-Instruct}"
-  VLM_GPU_UTIL="${VLM_GPU_UTIL:-0.75}"
+  VLM_GPU_UTIL="${VLM_GPU_UTIL:-0.95}"
+  VLM_MAX_MODEL_LEN="${VLM_MAX_MODEL_LEN:-24576}"
   VLM_HOST="${VLM_HOST:-0.0.0.0}"
 else
   VLM_MODEL_ID="${VLM_MODEL_ID:-Qwen/Qwen3-VL-8B-Instruct}"
   VLM_SERVED_NAME="${VLM_SERVED_NAME:-Qwen3-VL-8B-Instruct}"
   VLM_GPU_UTIL="${VLM_GPU_UTIL:-0.90}"
+  VLM_MAX_MODEL_LEN="${VLM_MAX_MODEL_LEN:-32768}"
   VLM_HOST="${VLM_HOST:-127.0.0.1}"
 fi
