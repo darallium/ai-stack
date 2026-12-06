@@ -15,8 +15,10 @@ mkdir -p "$dest/$ts"
   uv run --no-project --python 3.11 python "$here/bin/_sqlite_backup.py" \
   "$src/webui.db" "$dest/$ts/webui.db"
 
-# uploads / vector_db は稼働中のコピーなので best effort (終了コード1 = 読み取り中に変更あり)
-tar -C "$src" -czf "$dest/$ts/files.tar.gz" --ignore-failed-read uploads vector_db || [ $? -eq 1 ]
+tar_exit_file_changed=1
+# 読み取り中の変更を失敗にしないのは、稼働中の uploads / vector_db を止めずにコピーするため
+tar -C "$src" -czf "$dest/$ts/files.tar.gz" --ignore-failed-read uploads vector_db \
+  || [ $? -eq "$tar_exit_file_changed" ]
 
 find "$dest" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*-[0-9]*' | sort | head -n -"$keep" | xargs -r rm -rf --
 echo "backup done: $dest/$ts"

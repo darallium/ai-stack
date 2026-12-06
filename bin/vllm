@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
-# vLLM (OpenAI 互換 API, 127.0.0.1:8001) をネイティブのプロセスとして起動する。
-# モデルは ~/.config/ai-stack/vllm.env の VLLM_PROFILE (glm / qwen) で選ぶ。
-#   glm : 起動引数と環境変数は Public-Bytes/glm-5.3-one-spark の start.sh / serve-one-spark.sh (MIT) に合わせている
-#   qwen: vcruz305/Qwen3.8-Flash-Next-EXL3-DGX-Spark-recipe の vllm-plugin/serve.sh (MIT) に合わせている
+# glm : 起動引数と環境変数は Public-Bytes/glm-5.3-one-spark の start.sh / serve-one-spark.sh (MIT) に合わせている
+# qwen: vcruz305/Qwen3.8-Flash-Next-EXL3-DGX-Spark-recipe の vllm-plugin/serve.sh (MIT) に合わせている
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 cd "$HOME"
@@ -10,7 +8,7 @@ cd "$HOME"
 # shellcheck source=bin/_vllm_env
 . "$here/bin/_vllm_env"
 
-# DGX Spark (aarch64 / GB10) 専用。それ以外、または未セットアップなら何もしない (終了コード0 で再起動を繰り返さない)
+# 対象外ホストや未セットアップで失敗 (非 0) にしないのは、systemd に再起動を繰り返させないため
 if ! is_spark; then
   echo "vllm: DGX Spark (aarch64 / GB10) required; not starting on this host" >&2
   exit 0
@@ -27,7 +25,6 @@ export -n VLLM_PROFILE VLLM_SETUP_PROFILES VLLM_SERVED_NAME VLLM_MAX_MODEL_LEN V
   VLLM_MAX_NUM_SEQS VLLM_MAX_BATCHED_TOKENS VLLM_SPEC_CONFIG
 export LD_LIBRARY_PATH="$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-# 環境変数の既定値。~/.config/ai-stack/vllm.env に同じ名前で書けば、そちらが優先される
 effective=()
 set_defaults() {
   local kv name
@@ -38,7 +35,6 @@ set_defaults() {
     effective+=("$name=${!name}")
   done
 }
-# 再起動に時間がかかるので、実際に使う設定をジャーナルに残す
 log_settings() {
   echo "vllm: profile=$VLLM_PROFILE max_model_len=$VLLM_MAX_MODEL_LEN max_num_seqs=$VLLM_MAX_NUM_SEQS" \
     "max_batched_tokens=${VLLM_MAX_BATCHED_TOKENS:-auto} gpu_util=$VLLM_GPU_UTIL ${*:+$* }${effective[*]}"
@@ -63,14 +59,12 @@ case "$VLLM_PROFILE" in
     fi
     [ -f "$GLM_MODEL_DIR/model.safetensors.index.json" ] || not_ready "model missing at $GLM_MODEL_DIR"
     export PATH="$CUDA_HOME/bin:$HOME/.nix-profile/bin:$GLM_VENV/bin:$PATH"
-    # one-spark の既定値
     defaults=(
       GLOO_SOCKET_IFNAME=lo
       VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0
       TORCH_CUDA_ARCH_LIST=12.1a FLASHINFER_CUDA_ARCH_LIST=12.1a CUTE_DSL_ARCH=sm_121a
       EXL3_FUSED_MOE=1 EXL3_MOE_ROW_TILE=0 EXL3_TEMP_ROWS_FUSED=128
       EXL3_FAT_SORTED=0 EXL3_FAT_BATCHED=0 EXL3_FAT_KERNEL=1
-      # skip: 他のリクエストがデコード中なら新しいリクエストの prefill を後回しにする (同時リクエストは直列になる)
       GLM53_SUPPRESS_STOPS_IN_REASONING=1 GLM53_MIXED_PREFILL_CHUNK=skip
       GLM53_INDEXER_WORKSPACE=stock GLM53_SPINWAIT_MS=stock
       VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1800
@@ -103,8 +97,8 @@ case "$VLLM_PROFILE" in
     export PATH="$CUDA_HOME/bin:$HOME/.nix-profile/bin:$QWEN_VENV/bin:$PATH"
     set_defaults PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True VLLM_EXL3_NGRAM_KERNEL=ext
     log_settings "spec=$VLLM_SPEC_CONFIG"
-    if awk -v u="$VLLM_GPU_UTIL" 'BEGIN { exit !(u > 0.85) }'; then
-      echo "vllm[qwen]: WARN: GPU util $VLLM_GPU_UTIL is above 0.85, which the recipe never ran stably" >&2
+    if awk -v u="$VLLM_GPU_UTIL" -v max="$QWEN_RECIPE_MAX_GPU_UTIL" 'BEGIN { exit !(u > max) }'; then
+      echo "vllm[qwen]: WARN: GPU util $VLLM_GPU_UTIL is above $QWEN_RECIPE_MAX_GPU_UTIL, which the recipe never ran stably" >&2
     fi
     args=(
       serve "$QWEN_VIEW_DIR" "${common[@]}"
@@ -112,13 +106,13 @@ case "$VLLM_PROFILE" in
       --trust-remote-code
       --reasoning-parser qwen3
       --enable-auto-tool-choice --tool-call-parser qwen3_xml
-      # 36 層の線形アテンションの状態を bf16 で持つ (KV プールが約 8% 増える)。QSA の都合で KV は bf16 のまま (fp8 不可)
+      # glm と違い --kv-cache-dtype fp8 を付けないのは、QSA の都合で KV に fp8 を使えないため
       --mamba-ssm-cache-dtype bfloat16
     )
     if [ "$VLLM_SPEC_CONFIG" != none ]; then
       args+=(--speculative-config "$VLLM_SPEC_CONFIG")
-      if [ "$VLLM_MAX_MODEL_LEN" -gt 163840 ]; then
-        echo "vllm[qwen]: note: MTP drafts are all rejected past 163,840 prompt tokens; set QWEN_SPEC_CONFIG=none for such workloads" >&2
+      if [ "$VLLM_MAX_MODEL_LEN" -gt "$QWEN_MTP_MAX_PROMPT_TOKENS" ]; then
+        echo "vllm[qwen]: note: MTP drafts are all rejected past $QWEN_MTP_MAX_PROMPT_TOKENS prompt tokens; set QWEN_SPEC_CONFIG=none for such workloads" >&2
       fi
     fi
     exec "$QWEN_VENV/bin/vllm" "${args[@]}"

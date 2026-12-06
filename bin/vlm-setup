@@ -1,8 +1,4 @@
 #!/usr/bin/env bash
-# DGX Spark 上で Qwen3-VL-8B-Instruct 用の vLLM ランタイムを用意する (何度実行しても安全)。
-# GLM/Qwen (bin/vllm-setup) と違い EXL3 量子化や特殊パッチは不要。標準の vllm パッケージだけで動く。
-# モデル自体は bin/vlm の初回起動時に vLLM が Hugging Face から自動ダウンロードする。
-#   --if-spark  Spark 以外では何もせず成功する (mise bootstrap から呼ぶため)
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 cd "$HOME"
@@ -10,13 +6,17 @@ cd "$HOME"
 # shellcheck source=bin/_vlm_env
 . "$here/bin/_vlm_env"
 
-if ! is_spark; then
-  if [ "${1:-}" = --if-spark ]; then
-    echo "vlm-setup: not a DGX Spark; skipping"
+if ! is_spark && ! is_lan_offload; then
+  if [ "${1:-}" = --if-supported ]; then
+    echo "vlm-setup: not a supported host (DGX Spark / VLM_LAN_MODE=1); skipping"
     exit 0
   fi
-  echo "vlm-setup: DGX Spark (aarch64 / GB10) only" >&2
+  echo "vlm-setup: DGX Spark (aarch64 / GB10) or VLM_LAN_MODE=1 host only" >&2
   exit 1
+fi
+if uses_remote_vlm; then
+  echo "vlm-setup: VLM_URL points to another host ($VLM_URL); skipping the local VLM"
+  exit 0
 fi
 
 mise="$HOME/.local/bin/mise"

@@ -1,3 +1,5 @@
 .*
 __pycache__
 !.gitignore
+# ドット無しの mise ローカル上書き (.mise.local.toml は .* で既にカバー済み)
+mise.local.toml

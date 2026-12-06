@@ -12,14 +12,9 @@ export WEB_SEARCH_ENGINE=searxng
 export SEARXNG_QUERY_URL="http://127.0.0.1:8888/search?q=<query>"
 export CONTENT_EXTRACTION_ENGINE=docling
 export DOCLING_SERVER_URL="http://127.0.0.1:5001"
-# OCR(ja/en)・表構造・数式/コード抽出・画像説明 (bin/vlm の Qwen3-VL, 127.0.0.1:8002) を Docling に指示する。
-# model 名は bin/vlm の VLM_SERVED_NAME と一致させること
-# enable_remote_services はリクエスト単位の許可で、docling 側の DOCLING_SERVE_ENABLE_REMOTE_SERVICES=true
-# (サーバー全体の許可) とは別物。両方 true でないと picture_description_api への接続が拒否される
-export DOCLING_PARAMS='{"pdf_backend":"dlparse_v4","do_ocr":true,"force_ocr":false,"ocr_engine":"easyocr","ocr_lang":["ja","en"],"do_table_structure":true,"table_mode":"accurate","do_code_enrichment":true,"do_formula_enrichment":true,"do_picture_description":true,"enable_remote_services":true,"picture_description_api":"{\"url\":\"http://127.0.0.1:8002/v1/chat/completions\",\"params\":{\"model\":\"Qwen3-VL-8B-Instruct\"},\"timeout\":180,\"prompt\":\"Describe the image in detail. Extract visible text, numerical values, labels, diagrams, relationships, and technical information. Preserve exact values and units. Do not invent information.\"}"}'
-# 検索精度向上の推奨設定。ただし RAG_*/DOCLING_PARAMS などは ConfigVar で、初回起動時に
-# $DATA_DIR/webui.db へ保存されると以後は env より DB の値が優先される。
-# 既存運用中はここを変えても反映されないので、管理者設定 > 文書 で同じ値を手動設定すること
+# 画像説明の接続先 (VLM) は bin/docling の既定プリセットが持つので、ここでは有効化だけを指示する。
+# picture_description_api を送るとそちらが優先されプリセットが使われなくなるので、ここにも DB 側にも書かないこと
+export DOCLING_PARAMS='{"pdf_backend":"dlparse_v4","do_ocr":true,"force_ocr":false,"ocr_engine":"easyocr","ocr_lang":["ja","en"],"do_table_structure":true,"table_mode":"accurate","do_code_enrichment":true,"do_formula_enrichment":true,"do_picture_description":true}'
 export RAG_TEXT_SPLITTER=token
 export ENABLE_MARKDOWN_HEADER_TEXT_SPLITTER=true
 export CHUNK_SIZE=768

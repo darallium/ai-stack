@@ -1,8 +1,4 @@
 #!/usr/bin/env bash
-# DGX Spark 上で vLLM のランタイムとモデルを用意する (何度実行しても安全)。
-# VLLM_SETUP_PROFILES (既定 "glm qwen") の全プロファイルを用意するので、あとは VLLM_PROFILE の変更と再起動だけで切り替えられる。
-# 起動中のプロファイルに変更があったとき、またはサービスが止まっているときだけ dev.mise.vllm を再起動する。
-#   --if-spark  Spark 以外では何もせず成功する (mise bootstrap から呼ぶため)
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 cd "$HOME"
@@ -20,20 +16,20 @@ if ! is_spark; then
 fi
 
 mise="$HOME/.local/bin/mise"
-changed=" "  # 何か用意し直したプロファイル
+declare -A rebuilt_profiles=()
 
-# if の条件部で呼ぶと関数内の set -e が効かなくなるので、結果は changed に記録する
-download_model() { # <profile> <hf id> <revision> <dir> <GiB needed>
-  local profile=$1 id=$2 rev=$3 dir=$4 need=$5 avail
+# 結果を戻り値でなく rebuilt_profiles で返すのは、if の条件部で呼ぶと関数内の set -e が効かなくなるため
+download_model() {
+  local profile=$1 id=$2 rev=$3 dir=$4 need_gib=$5 avail
   if [ -f "$dir/REVISION" ] && [ "$(cut -d' ' -f1 "$dir/REVISION")" = "$rev" ]; then
     echo "already downloaded: $id @ $rev"
     return 0
   fi
-  changed+="$profile "
+  rebuilt_profiles[$profile]=1
   mkdir -p "$dir"
   avail=$(df -BG --output=avail "$dir" | tail -1 | tr -dc 0-9)
-  if [ "$avail" -lt "$need" ]; then
-    echo "WARN: only ${avail} GiB free on $(df --output=target "$dir" | tail -1); $id needs about $need GiB" >&2
+  if [ "$avail" -lt "$need_gib" ]; then
+    echo "WARN: only ${avail} GiB free on $(df --output=target "$dir" | tail -1); $id needs about $need_gib GiB" >&2
   fi
   "$mise" -C "$here" exec -- \
     uvx --from 'huggingface_hub==2.5.0' hf download "$id" --revision "$rev" --local-dir "$dir"
@@ -53,11 +49,10 @@ setup_glm() {
   if [ -f "$GLM_STAMP" ] && [ "$(cat "$GLM_STAMP")" = "$GLM_IMAGE" ] && [ -d "$GLM_SITE/vllm" ]; then
     echo "already extracted"
   else
-    changed+="glm "
+    rebuilt_profiles[glm]=1
     rm -f "$GLM_STAMP"
     tmp="$GLM_RUNTIME_DIR/rootfs.new"
-    # レイヤーを重ねた最終状態のファイルシステムから、Python パッケージと one-spark の付属物だけを取り出す (約 9 GiB の取得)。
-    # 4 GiB 超のレイヤーを一続きで読むため、途中で切れたら最初からやり直す
+    # 途中から再開せず最初からやり直すのは、4 GiB 超のレイヤーを一続きで読むため
     for attempt in 1 2 3; do
       rm -rf "$tmp"
       mkdir -p "$tmp"
@@ -76,7 +71,7 @@ setup_glm() {
   [ -x "$GLM_VENV/bin/python" ] \
     || "$mise" -C "$here" exec -- uv venv --managed-python --python 3.12 "$GLM_VENV"
   py="$GLM_VENV/bin/python"
-  # 取り出した dist-packages を site dir として追加する (中の .pth も処理される)
+  # パスを .pth に直接書かず site.addsitedir を使うのは、取り出した dist-packages 内の .pth も処理させるため
   "$py" - "$GLM_SITE" <<'PY'
 import sys, sysconfig
 from pathlib import Path
@@ -86,15 +81,12 @@ print("wrote", pth)
 PY
 
   echo "== glm 3/5 patches (.pth paths, one-spark start-time patch, per-layer EXL3 K)"
-  # イメージ内の .pth (nvidia_cutlass_dsl ほか) が絶対パスを含む場合に、展開先を指すよう書き換える
   for pth in "$GLM_SITE"/*.pth; do
     sed -i "s#/usr/local/lib/python3.12/dist-packages#$GLM_SITE#g" "$pth"
   done
-  # コンテナでは起動のたびに実行していたもの。ここでは展開先のパスに書き換えて一度だけ適用する (再適用しても安全)
   sed "s#/usr/local/lib/python3.12/dist-packages#$GLM_SITE#g" \
     "$GLM_ROOTFS/opt/glm53/patch_glm_video_placeholders.py" > "$GLM_RUNTIME_DIR/patch_glm_video_placeholders.py"
   (cd "$GLM_RUNTIME_DIR" && "$py" patch_glm_video_placeholders.py)
-  # MikeRoz 2.51bpw は K=2 と K=3 の層が混在する。one-spark は全層 int(bits)=2 で確保して読み込みに失敗するため直す
   "$py" "$here/bin/_patch_exl3_per_layer_k.py" "$GLM_SITE/vllm/model_executor/layers/quantization/exl3.py"
 
   echo "== glm 4/5 import check"
@@ -111,15 +103,16 @@ PY
   download_model glm "$GLM_MODEL_ID" "$GLM_MODEL_REVISION" "$GLM_MODEL_DIR" 100
 }
 
-fetch_src() { # <name> <github owner/repo> <commit>
-  local dst="$QWEN_SRC/$1"
-  if [ -f "$dst/.rev" ] && [ "$(cat "$dst/.rev")" = "$3" ]; then
+fetch_src() {
+  local name=$1 github_repo=$2 commit=$3
+  local dst="$QWEN_SRC/$name"
+  if [ -f "$dst/.rev" ] && [ "$(cat "$dst/.rev")" = "$commit" ]; then
     return
   fi
   rm -rf "$dst" "$dst.new"
   mkdir -p "$dst.new"
-  curl -fsSL "https://codeload.github.com/$2/tar.gz/$3" | tar -xz -C "$dst.new" --strip-components=1
-  printf '%s' "$3" > "$dst.new/.rev"
+  curl -fsSL "https://codeload.github.com/$github_repo/tar.gz/$commit" | tar -xz -C "$dst.new" --strip-components=1
+  printf '%s' "$commit" > "$dst.new/.rev"
   mv "$dst.new" "$dst"
 }
 
@@ -130,7 +123,7 @@ setup_qwen() {
   if [ -f "$QWEN_STAMP" ] && [ "$(cat "$QWEN_STAMP")" = "$QWEN_RUNTIME_ID" ]; then
     echo "== qwen runtime: ready ($QWEN_RUNTIME_ID)"
   else
-    changed+="qwen "
+    rebuilt_profiles[qwen]=1
     rm -f "$QWEN_STAMP"
     mkdir -p "$QWEN_SRC"
 
@@ -143,9 +136,7 @@ setup_qwen() {
     fetch_src vllm-exl3 vcruz305/vllm-exl3 "$QWEN_PLUGIN_REV"
 
     echo "== qwen 3/6 build exllamav3 (CUDA extension for sm_121; takes a while)"
-    # x86 専用の命令を除く aarch64 用パッチ (vllm-exl3 同梱、再適用しても安全)
     "$py" "$plugin/tools/patch_exllamav3_aarch64.py" "$QWEN_SRC/exllamav3/exllamav3/exllamav3_ext"
-    # vLLM が統一メモリの大半を持っている間は、コンパイルの並列数を絞る
     jobs="${MAX_JOBS:-}"
     if [ -z "$jobs" ]; then
       if systemctl --user is-active --quiet dev.mise.vllm; then
@@ -192,7 +183,7 @@ PY
   if [ -f "$QWEN_VIEW_DIR/VIEW" ] && [ "$(cat "$QWEN_VIEW_DIR/VIEW")" = "$QWEN_VIEW_ID" ]; then
     echo "already built"
   else
-    changed+="qwen "
+    rebuilt_profiles[qwen]=1
     "$py" -I "$here/bin/_qwen_pack_view.py" "$QWEN_MODEL_DIR" "$QWEN_VIEW_DIR" \
       "$plugin/tools/exl3_pack_tools" "$QWEN_VIEW_ID"
   fi
@@ -209,7 +200,7 @@ done
 echo "== service (active profile: $VLLM_PROFILE)"
 if ! systemctl --user cat dev.mise.vllm >/dev/null 2>&1; then
   echo "service not installed yet; run: mise bootstrap"
-elif [[ "$changed" == *" $VLLM_PROFILE "* ]] || ! systemctl --user is-active --quiet dev.mise.vllm; then
+elif [[ -v rebuilt_profiles[$VLLM_PROFILE] ]] || ! systemctl --user is-active --quiet dev.mise.vllm; then
   systemctl --user reset-failed dev.mise.vllm 2>/dev/null || true
   systemctl --user restart dev.mise.vllm
   echo "restarted. API readiness takes several minutes: journalctl --user -u dev.mise.vllm -f"

@@ -1,0 +1,27 @@
+[env]
+VLM_LAN_MODE = "1"
+
+[bootstrap.services.vlm]
+scope = "user"
+description = "vLLM Qwen3-VL-4B-Instruct for Docling picture descriptions (0.0.0.0:8002, LAN offload)"
+command = "~/workdir/ai-stack/bin/vlm"
+restart = "on-failure"
+environment = { VLM_LAN_MODE = "1" }
+
+[tasks.bootstrap]
+run = [
+  "loginctl enable-linger \"$USER\" || echo 'WARN: enable-linger failed; services only run while logged in'",
+  "bin/vlm-setup",
+]
+
+[tasks.vlm]
+description = "Run the Qwen3-VL vision model in the foreground (LAN offload host)"
+run = "bin/vlm"
+
+[tasks."vlm:setup"]
+description = "Prepare the Qwen3-VL vLLM runtime for Docling picture descriptions, restarting it only if needed (LAN offload host)"
+run = "bin/vlm-setup"
+
+[tasks.status]
+description = "Show daemon state"
+run = "systemctl --user --no-pager status dev.mise.vlm"

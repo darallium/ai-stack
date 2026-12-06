@@ -1,14 +1,25 @@
-#!/bin/sh
-set -eu
+#!/usr/bin/env bash
+set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 cd "$HOME"
-# CPU 版 torch (CUDA 版は数GBあり、aarch64 でも安定して動く)
-# picture_description_api (bin/vlm の Qwen3-VL, DOCLING_PARAMS 経由) など外部APIへの接続を許可する
+
+# shellcheck source=bin/_vlm_env
+. "$here/bin/_vlm_env"
+
 export DOCLING_SERVE_ENABLE_REMOTE_SERVICES=true
-# 複数ファイル/複数ページの変換を並列処理する (既定2workers)。share_models=true でワーカーごとに
-# モデルを複製しない (false だとワーカー数倍のメモリを使う)。UVICORN_WORKERS は 1 のまま
-# (local engine は複数 uvicorn worker だと非同期タスクが 404 になる既知の問題がある)
+# 画像説明 (bin/vlm の Qwen3-VL) の接続先とキーは Open WebUI ではなくここで持つ。クライアントが
+# picture_description_api を送らなければこの既定プリセットが使われるので、VLM の場所やキーを変えても
+# Open WebUI の設定 (DB に保存される DOCLING_PARAMS) に触れずに済む。
+# generation_config の max_new_tokens を指定するのは、既定の 200 では詳細な説明が途中で切れるため
+prompt='Describe the image in detail. Extract visible text, numerical values, labels, diagrams, relationships, and technical information. Preserve exact values and units. Do not invent information.'
+DOCLING_SERVE_CUSTOM_PICTURE_DESCRIPTION_PRESETS=$(printf '{"qwen3-vl":{"model_spec":{"name":"%s","default_repo_id":"%s","prompt":"%s","response_format":"plaintext"},"prompt":"%s","generation_config":{"max_new_tokens":1024,"do_sample":false},"engine_options":{"engine_type":"api","url":"%s","headers":{"Authorization":"Bearer %s"},"params":{"model":"%s"},"timeout":180}}}' \
+  "$VLM_SERVED_NAME" "$VLM_MODEL_ID" "$prompt" "$prompt" "$VLM_URL" "$VLM_API_KEY" "$VLM_SERVED_NAME")
+export DOCLING_SERVE_CUSTOM_PICTURE_DESCRIPTION_PRESETS
+export DOCLING_SERVE_DEFAULT_PICTURE_DESCRIPTION_PRESET=qwen3-vl
+# share_models を false にしないのは、ワーカー数倍のメモリを使うため。UVICORN_WORKERS を 1 から増やさないのは、
+# local engine では複数 uvicorn worker だと非同期タスクが 404 になる既知の問題があるため
 export DOCLING_SERVE_ENG_LOC_NUM_WORKERS=8
 export DOCLING_SERVE_ENG_LOC_SHARE_MODELS=true
+# CUDA 版 torch にしないのは、数 GB あるうえ CPU 版でも aarch64 で安定して動くため
 exec "$HOME/.local/bin/mise" -C "$here" exec -- \
   uvx --torch-backend cpu --with easyocr docling-serve@1.41.0 run --host 127.0.0.1 --port 5001

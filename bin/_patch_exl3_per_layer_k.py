@@ -1,10 +1,5 @@
-"""one-spark の EXL3 ローダーを、層ごとに K が違う pack (MikeRoz 2.51bpw: K=2 と K=3 の層が混在) に対応させる。
-
-ルーティング専門家の trellis を全層 int(bits) で確保していたのを、tensor_storage ledger にある
-その層の実際の K で確保するよう変える。推論側は元から trellis の形状から K を取っているので変更しない。
-使い方: python _patch_exl3_per_layer_k.py <site-packages>/vllm/model_executor/layers/quantization/exl3.py
-"""
-import sys
+"""推論側を変更しないのは、元から trellis の形状から K を取っているため。"""
+import argparse
 from pathlib import Path
 
 HELPER = r'''
@@ -51,7 +46,10 @@ EDITS = (
 
 
 def main() -> None:
-    path = Path(sys.argv[1])
+    parser = argparse.ArgumentParser()
+    parser.add_argument("exl3_py", type=Path,
+                        help="<site-packages>/vllm/model_executor/layers/quantization/exl3.py")
+    path = parser.parse_args().exl3_py
     text = path.read_text()
     if "def _exl3_routed_k(" in text:
         print("exl3 per-layer K: already patched")

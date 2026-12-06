@@ -1,5 +1,5 @@
 # shellcheck shell=bash disable=SC2034
-# bin/vllm, bin/vllm-setup から source される (ここで定義する変数はそちらで使う)。上書きは ~/.config/ai-stack/vllm.env に書く。
+# SC2034 を抑止するのは、ここで定義する変数を source する側で使うため
 cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/ai-stack"
 data_dir="${XDG_DATA_HOME:-$HOME/.local/share}/ai-stack"
 
@@ -17,14 +17,9 @@ fi
 
 export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
 
-# どちらのモデルで起動するか。vllm.env に VLLM_PROFILE=qwen と書いて systemctl --user restart dev.mise.vllm で切り替える
-#   glm : GLM-5.3-Flash Uncensored EXL3 2.51bpw (one-spark のランタイム)
-#   qwen: Qwen3.8-Flash-Next Uncensored EXL3 3bpw + HermiHg MTP (vLLM 0.29 + vllm-exl3)
 VLLM_PROFILE="${VLLM_PROFILE:-glm}"
-# mise bootstrap / mise run vllm:setup で用意するプロファイル (既定は両方。切り替えはダウンロード済みのものから選ぶ)
 VLLM_SETUP_PROFILES="${VLLM_SETUP_PROFILES:-glm qwen}"
 
-# --- glm: Public-Bytes/glm-5.3-one-spark の公開イメージ (general23, arm64) から Python パッケージ一式を取り出して使う
 GLM_IMAGE="${GLM_IMAGE:-ghcr.io/gitcommit90/glm-5.3-one-spark@sha256:ba6db0547b24162854948fb16cda68dd4408360e03aeba480edb8d3d876eaeef}"
 GLM_RUNTIME_DIR="${GLM_RUNTIME_DIR:-$data_dir/vllm-runtime}"
 GLM_ROOTFS="$GLM_RUNTIME_DIR/rootfs"
@@ -35,30 +30,26 @@ GLM_MODEL_ID="${GLM_MODEL_ID:-MikeRoz/GLM-5.3-Flash-Uncensored-2.51bpw-h6-exl3}"
 GLM_MODEL_REVISION="${GLM_MODEL_REVISION:-d6eb7f518c1a183f09bc677c1864b5a888625e27}"
 GLM_MODEL_DIR="${GLM_MODEL_DIR:-$HOME/models/$(basename "$GLM_MODEL_ID")}"
 
-# --- qwen: PyPI の vLLM 0.29.0 (Qwen4Exp を同梱) + exllamav3 1.4.7 (ソースからビルド) + vllm-exl3 (AGPL-3.0)
 QWEN_RUNTIME_DIR="${QWEN_RUNTIME_DIR:-$data_dir/vllm-qwen-runtime}"
 QWEN_VENV="$QWEN_RUNTIME_DIR/venv"
 QWEN_SRC="$QWEN_RUNTIME_DIR/src"
 QWEN_STAMP="$QWEN_RUNTIME_DIR/STAMP"
 QWEN_VLLM_VERSION=0.29.0
 QWEN_EXLLAMAV3_REV=ca13bdd83a1f4a74fd817b88f49509e0f22a9b07 # turboderp-org/exllamav3 v1.4.7
-QWEN_PLUGIN_REV=94c29ba25a66a7583bfa49546c783d3e70859cc6    # vcruz305/vllm-exl3 (Spark で計測された版)
+QWEN_PLUGIN_REV=94c29ba25a66a7583bfa49546c783d3e70859cc6
 QWEN_RUNTIME_ID="vllm==$QWEN_VLLM_VERSION exllamav3@$QWEN_EXLLAMAV3_REV vllm-exl3@$QWEN_PLUGIN_REV"
 QWEN_MODEL_ID="${QWEN_MODEL_ID:-doth4580/Lygodactylus-FlashNext-Uncensored-3bpw-HermiHg-MTP}"
 QWEN_MODEL_REVISION="${QWEN_MODEL_REVISION:-efdfd76a78b46d95c3af36691e5bbdbbf87e0898}"
 QWEN_MODEL_DIR="${QWEN_MODEL_DIR:-$HOME/models/$(basename "$QWEN_MODEL_ID")}"
-# vLLM はダウンロードしたパックを書き換えずに作ったビューから読む (bin/_qwen_pack_view.py)
 QWEN_VIEW_DIR="$QWEN_MODEL_DIR.vllm"
 # 末尾の view<N> はビューの作り方の版。_qwen_pack_view.py を変えたら上げる (既存のビューが作り直される)
-#   view2: lm_head の K を language_model.lm_head でも引けるようにした
 QWEN_VIEW_ID="$QWEN_MODEL_REVISION vllm-exl3@$QWEN_PLUGIN_REV view2"
+QWEN_RECIPE_MAX_GPU_UTIL=0.85
+QWEN_MTP_MAX_PROMPT_TOKENS=163840
 
-# 起動設定。優先順位は VLLM_* (起動中のプロファイルに効く) > GLM_* / QWEN_* > 既定値
 _qwen_spec='{"method":"mtp","num_speculative_tokens":3}'
 case "$VLLM_PROFILE" in
   glm)
-    # Spark の実測で KV 10〜13 GiB (75〜98 万トークン) が確保され、2 並列・32K 入力でも使用率は最大 7.4%。
-    # max_num_seqs と max_batched_tokens は one-spark の既定 (4 / 7168) に合わせる
     VLLM_SERVED_NAME="${VLLM_SERVED_NAME:-${GLM_SERVED_NAME:-GLM-5.3-Flash-Uncensored-EXL3-2.51bpw}}"
     VLLM_MAX_MODEL_LEN="${VLLM_MAX_MODEL_LEN:-${GLM_MAX_MODEL_LEN:-65536}}"
     VLLM_GPU_UTIL="${VLLM_GPU_UTIL:-${GLM_GPU_UTIL:-0.90}}"
@@ -66,15 +57,12 @@ case "$VLLM_PROFILE" in
     VLLM_MAX_BATCHED_TOKENS="${VLLM_MAX_BATCHED_TOKENS:-${GLM_MAX_BATCHED_TOKENS:-7168}}"
     ;;
   qwen)
-    # vcruz305 の Qwen レシピ (vllm-plugin/serve.sh) の計測済み構成。文脈長だけ MTP の受理率が 0 になる
-    # 163,840 トークンより下に抑えている。0.85 を超える GPU_UTIL はレシピで未検証
     VLLM_SERVED_NAME="${VLLM_SERVED_NAME:-${QWEN_SERVED_NAME:-Qwen3.8-Flash-Next-Uncensored-EXL3-3bpw}}"
+    # 文脈長だけレシピの構成どおりにしないのは、QWEN_MTP_MAX_PROMPT_TOKENS を超えると MTP の受理率が 0 になるため
     VLLM_MAX_MODEL_LEN="${VLLM_MAX_MODEL_LEN:-${QWEN_MAX_MODEL_LEN:-131072}}"
     VLLM_GPU_UTIL="${VLLM_GPU_UTIL:-${QWEN_GPU_UTIL:-0.80}}"
     VLLM_MAX_NUM_SEQS="${VLLM_MAX_NUM_SEQS:-${QWEN_MAX_NUM_SEQS:-4}}"
-    # 空なら vLLM の既定 (MTP 使用時は 2048 に制限される)
     VLLM_MAX_BATCHED_TOKENS="${VLLM_MAX_BATCHED_TOKENS:-${QWEN_MAX_BATCHED_TOKENS:-}}"
-    # none で投機的デコードを無効にする
     VLLM_SPEC_CONFIG="${VLLM_SPEC_CONFIG:-${QWEN_SPEC_CONFIG:-$_qwen_spec}}"
     ;;
   *)

@@ -1,17 +1,10 @@
-"""Qwen EXL3 パックから、vllm-exl3 で読める「ビュー」ディレクトリを作る (元のパックは変更しない)。
+"""パックを直接書き換えずビューを作るのは、veloGB10 や exllamav3 からもパックをそのまま使えるようにしておくため。
 
-hf download したパックはそのまま残し (veloGB10 や exllamav3 からも使える状態のまま)、ビューには
-  - パックの各ファイルへのシンボリックリンク
-  - config.json のコピー (vllm-exl3 の qwen_pack_config.py が書き換える)
-  - 同じテンソル名を別ファイルにも持つシャードの、重複を除いたコピー
-を置き、vllm-exl3 のパック用ツール (scan → config 書き換え → index 再生成) をビューに対して実行する。
-
-HermiHg-MTP 版のパックは MTP ヘッドの 59 テンソルを model-00007 と zz_mtp_head_hermihg の両方に持ち、
-元の index で zz_ 側を選ばせている。vLLM は index ではなくファイル内の全テンソルを読み、
-index 再生成ツールも重複を拒否するため、元の index が別ファイルに割り当てているテンソルを除いたコピーを作る。
-
-使い方: python -I _qwen_pack_view.py <pack_dir> <view_dir> <vllm-exl3/tools/exl3_pack_tools> <stamp>
+重複テンソルを持つシャードをシンボリックリンクにせず、重複を除いたコピーにするのは、vLLM が index ではなく
+ファイル内の全テンソルを読み、index 再生成ツールも重複を拒否するため (HermiHg-MTP 版は MTP ヘッドの
+59 テンソルを model-00007 と zz_mtp_head_hermihg の両方に持つ)。
 """
+import argparse
 import json
 import os
 import shutil
@@ -31,7 +24,6 @@ def read_header(path: Path) -> tuple[int, dict]:
 
 
 def write_filtered(src: Path, dst: Path, drop: set[str]) -> None:
-    """src から drop のテンソルを除いた safetensors を dst に書く (データはバイト単位でそのまま写す)。"""
     n, header = read_header(src)
     base = 8 + n
     meta = header.pop("__metadata__", None)
@@ -73,15 +65,7 @@ def write_filtered(src: Path, dst: Path, drop: set[str]) -> None:
 
 
 def alias_lm_head(cfg_path: Path) -> None:
-    """lm_head の K を、vLLM 側の名前 language_model.lm_head でも引けるようにする。
-
-    qwen_pack_config.py は dense linear の K をパック内の名前で記録し、model.language_model.* などの
-    接頭辞だけを vLLM 側の名前に読み替える。トップレベルの lm_head は読み替えられないので、vLLM の
-    language_model.lm_head は既定の K (dense linear で最も多い K) で確保される。turboderp のパックは
-    lm_head も既定と同じ K なので問題にならないが、HermiHg-MTP 版は lm_head が K=5 (head_bits 5)、
-    既定が K=4 のため `EXL3 linear load shape mismatch ... dest (160, 15520, 64) != loaded (160, 15520, 80)`
-    で読み込みが止まる。MTP 側の lm_head は vLLM でも lm_head という名前なので、そのままでよい。
-    """
+    # lm_head を改名せず別名を足すのは、MTP 側の lm_head が vLLM でも lm_head という名前で引かれるため
     cfg = json.loads(cfg_path.read_text())
     holders = [cfg, cfg.get("text_config") or {}]
     added = 0
@@ -96,7 +80,13 @@ def alias_lm_head(cfg_path: Path) -> None:
 
 
 def main() -> None:
-    pack, view, tools, stamp = Path(sys.argv[1]).resolve(), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4]
+    parser = argparse.ArgumentParser()
+    parser.add_argument("pack_dir", type=Path)
+    parser.add_argument("view_dir", type=Path)
+    parser.add_argument("pack_tools_dir", type=Path, help="vllm-exl3/tools/exl3_pack_tools")
+    parser.add_argument("stamp")
+    args = parser.parse_args()
+    pack, view, tools, stamp = args.pack_dir.resolve(), args.view_dir, args.pack_tools_dir, args.stamp
     if view.resolve() == pack:
         raise SystemExit("view_dir must differ from pack_dir")
     index = json.loads((pack / "model.safetensors.index.json").read_text())["weight_map"]

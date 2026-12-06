@@ -114,6 +114,7 @@ journalctl --user -u dev.mise.vllm -f
 | 接続 → Ollama API | 無効 |
 | ウェブ検索 → SearXNG クエリ URL | `http://127.0.0.1:8888/search?q=<query>` |
 | ドキュメント → コンテンツ抽出エンジン | Docling（サーバー URL は `http://127.0.0.1:5001`） |
+| ドキュメント → Docling のパラメータと RAG 設定 | [`bin/open-webui`](bin/open-webui) の `DOCLING_PARAMS`、`RAG_*`、`CHUNK_*` と同じ値 |
 
 ホスト上での Open Terminal 実行は無効化しました。既存の `dev.mise.open-terminal` が動いている場合は停止してください。ブリッジは `mise bootstrap` では自動起動しません。[導入・検証手順](docs/IMPLEMENTATION/terminal-api-operations.md)に従い、読取専用照合サービスと VM 基盤を別途用意します。Open WebUI 本体は改修しません。
 

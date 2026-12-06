@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# Qwen3-VL-8B-Instruct (OpenAI 互換 API, 127.0.0.1:8002) を常時起動のネイティブプロセスとして動かす。
-# bin/open-webui の DOCLING_PARAMS.picture_description_api (Docling 経由) がここを呼び、画像・グラフを説明させる。
-# GLM/Qwen のプロファイル切り替え (dev.mise.vllm) とは独立したサービス。認証なし (127.0.0.1 限定、Docling からのみ想定)。
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 cd "$HOME"
@@ -9,9 +6,13 @@ cd "$HOME"
 # shellcheck source=bin/_vlm_env
 . "$here/bin/_vlm_env"
 
-# DGX Spark (aarch64 / GB10) 専用。それ以外、または未セットアップなら何もしない (終了コード0 で再起動を繰り返さない)
-if ! is_spark; then
-  echo "vlm: DGX Spark (aarch64 / GB10) required; not starting on this host" >&2
+# 対象外ホストや未セットアップで失敗 (非 0) にしないのは、systemd に再起動を繰り返させないため
+if ! is_spark && ! is_lan_offload; then
+  echo "vlm: DGX Spark (aarch64 / GB10) or VLM_LAN_MODE=1 host required; not starting on this host" >&2
+  exit 0
+fi
+if uses_remote_vlm; then
+  echo "vlm: VLM_URL points to another host ($VLM_URL); not starting the local VLM" >&2
   exit 0
 fi
 if [ ! -x "$VLM_VENV/bin/vllm" ]; then
@@ -22,12 +23,12 @@ fi
 export LD_LIBRARY_PATH="$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export PATH="$CUDA_HOME/bin:$HOME/.nix-profile/bin:$VLM_VENV/bin:$PATH"
 
-echo "vlm: model=$VLM_MODEL_ID served_name=$VLM_SERVED_NAME max_model_len=$VLM_MAX_MODEL_LEN gpu_util=$VLM_GPU_UTIL port=$VLM_PORT"
+echo "vlm: model=$VLM_MODEL_ID served_name=$VLM_SERVED_NAME max_model_len=$VLM_MAX_MODEL_LEN gpu_util=$VLM_GPU_UTIL host=$VLM_HOST port=$VLM_PORT"
 
-# モデル自体は初回起動時に Hugging Face から自動ダウンロードされる (~17GiB)
 exec "$VLM_VENV/bin/vllm" serve "$VLM_MODEL_ID" \
   --served-model-name "$VLM_SERVED_NAME" \
-  --host 127.0.0.1 --port "$VLM_PORT" \
+  --host "$VLM_HOST" --port "$VLM_PORT" \
+  --api-key "$VLM_API_KEY" \
   --trust-remote-code \
   --max-model-len "$VLM_MAX_MODEL_LEN" \
   --gpu-memory-utilization "$VLM_GPU_UTIL" \

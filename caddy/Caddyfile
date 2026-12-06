@@ -3,14 +3,13 @@
 	auto_https disable_redirects
 }
 
-# LAN 向け。ホスト名なしで待ち受け、接続先 IP / ホスト名ごとに内部CAで証明書を発行する。
 :8443 {
 	tls internal {
 		on_demand
 	}
 
-	# vLLM の OpenAI 互換 API。認証は vLLM 側の --api-key (VLLM_API_KEY) が担う。
-	# /v1 以外 (/metrics, /docs など) は公開しない。SSE を遅延させないよう圧縮しない。
+	# ここで認証しないのは、vLLM の --api-key (VLLM_API_KEY) が担うため。
+	# encode を掛けないのは、SSE を遅延させないため。
 	handle /v1/* {
 		reverse_proxy 127.0.0.1:8001 {
 			flush_interval -1
