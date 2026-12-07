@@ -2,7 +2,7 @@
 
 Linux 上で Open WebUI を中心としたローカル AI 環境を動かすための設定集です。`mise bootstrap` が依存パッケージを導入し、各サービスを systemd の user サービスとして登録します。検索、文書抽出、ターミナル API、毎日のバックアップも同じ構成で管理します。
 
-LLM は DGX Spark 上の vLLM が提供します。Spark 以外でも Open WebUI などは起動しますが、この構成だけではチャット用のローカルモデルは使えません。Caddy は Open WebUI と vLLM API を LAN の 8443 番ポートへ公開します。
+LLM は DGX Spark 上の vLLM が提供します。Spark 以外でも Open WebUI などは起動しますが、この構成だけではチャット用のローカルモデルは使えません。Spark の Caddy は Open WebUI と LLM API を LAN の 8443 番ポートへ公開します。ユーザー別 API キーを使う場合は、VLM ホストの LiteLLM が API を認証します。
 
 ## 構成
 
@@ -13,7 +13,9 @@ LLM は DGX Spark 上の vLLM が提供します。Spark 以外でも Open WebUI
 | SearXNG | `http://127.0.0.1:8888` | Open WebUI のウェブ検索 |
 | Docling Serve | `http://127.0.0.1:5001` | Open WebUI の文書抽出 |
 | Terminal API ブリッジ | `http://127.0.0.1:8000`（別途導入） | 会話専用 VM への転送。未検証の基盤では実行拒否 |
-| Caddy | `https://<ホストのIP>:8443` | Open WebUI と vLLM API の LAN 向け入口 |
+| LiteLLM | VLM ホストの `http://127.0.0.1:4000/v1` | ユーザー別キーの認証と Spark の vLLM への転送 |
+| PostgreSQL | VLM ホストの `127.0.0.1:5432` | LiteLLM の仮想キーと利用記録。同じホストからだけ接続 |
+| Caddy | `https://<ホストのIP>:8443` | Open WebUI と LLM API の LAN 向け入口 |
 
 Open WebUI のバックアップは、systemd timer が毎日 03:30 に作成します。各サービスの起動定義は [`mise.toml`](mise.toml)、接続と起動引数は [`bin/`](bin/) にあります。
 
@@ -58,7 +60,7 @@ VLLM_SETUP_PROFILES=glm
 mise bootstrap
 ```
 
-`mise bootstrap` は user サービスとバックアップ timer を登録します。また、ログアウト後もサービスを動かすために linger の有効化を試みます。DGX Spark では、続けて vLLM のランタイムとモデルを取得します。取得やビルドには時間がかかります。中断した場合は同じコマンドを再実行できます。
+`mise bootstrap` は user サービスとバックアップ timer を登録します。また、ログアウト後もサービスを動かすために linger の有効化を試みます。DGX Spark では、続けて vLLM のランタイムとモデルを取得します。取得やビルドには時間がかかります。中断した場合は同じコマンドを再実行できます。LiteLLM の初回導入は下記の「ユーザー別 API キー」を先に設定します。
 
 Caddy はセットアップ後、全インターフェースの 8443 番ポートで待ち受けます。LAN への公開が不要なら `systemctl --user disable --now dev.mise.caddy` で停止できます。
 
@@ -102,29 +104,76 @@ journalctl --user -u dev.mise.vllm -f
 
 プロファイルごとの文脈長やメモリ割り当ては、同じ `vllm.env` に `GLM_MAX_MODEL_LEN`、`QWEN_MAX_MODEL_LEN`、`GLM_GPU_UTIL`、`QWEN_GPU_UTIL` などを指定します。`VLLM_MAX_MODEL_LEN` のような共通名は、選択中のプロファイルで個別設定より優先されます。全項目と既定値は [`bin/_vllm_env`](bin/_vllm_env) を参照してください。`QWEN_SPEC_CONFIG=none` で Qwen の MTP を無効にできます。
 
-検証状況（2026-12-02 の記録）：GLM は API サーバーの起動まで確認済みです。推論応答と Open WebUI からの利用は未確認です。Qwen はこのモデル構成での Spark 上の起動が未確認です。
-
 ## Open WebUI の接続設定
 
-新しい Open WebUI データベースでは、起動スクリプトが vLLM、SearXNG、Docling の接続先を環境変数で渡します。既存の `~/.open-webui/webui.db` がある場合は、保存済みの管理画面設定が優先されることがあります。モデルや検索、文書抽出が使えないときは、次を確認してください。
+既存の `~/.open-webui/webui.db` がある場合、管理画面に保存した接続設定が使われることがあります。モデル、検索、文書抽出が使えないときは、次の設定を確認してください。
 
 | 管理画面の項目 | 値 |
 | --- | --- |
-| 接続 → OpenAI API | `http://127.0.0.1:8001/v1` と `~/.config/ai-stack/vllm.key` の値 |
+| 接続 → OpenAI API | LiteLLM 切り替え前は `http://127.0.0.1:8001/v1` と `vllm.key`。切り替え後は Spark の Caddy が提供する `http://127.0.0.1:4002/v1` と `open-webui.key`。公開モデル名は起動中の `glm` または `qwen` |
 | 接続 → Ollama API | 無効 |
 | ウェブ検索 → SearXNG クエリ URL | `http://127.0.0.1:8888/search?q=<query>` |
 | ドキュメント → コンテンツ抽出エンジン | Docling（サーバー URL は `http://127.0.0.1:5001`） |
 | ドキュメント → Docling のパラメータと RAG 設定 | [`bin/open-webui`](bin/open-webui) の `DOCLING_PARAMS`、`RAG_*`、`CHUNK_*` と同じ値 |
 
-ホスト上での Open Terminal 実行は無効化しました。既存の `dev.mise.open-terminal` が動いている場合は停止してください。ブリッジは `mise bootstrap` では自動起動しません。[導入・検証手順](docs/IMPLEMENTATION/terminal-api-operations.md)に従い、読取専用照合サービスと VM 基盤を別途用意します。Open WebUI 本体は改修しません。
+Docling Serve は DGX Spark では CUDA 13 版 PyTorch と `DOCLING_DEVICE=cuda` を使います。GPU のないホストでは CPU 版を使います。変更を適用するには Spark で `systemctl --user restart dev.mise.docling` を実行し、文書を取り込む間に `nvidia-smi` と `journalctl --user -u dev.mise.docling -f` で利用状況とエラーを確認してください。PDF の解析など GPU に移らない処理もあるため、CPU 使用率がゼロにはなりません。vLLM とメモリを共有して CUDA メモリ不足になる場合は、Docling のサービス環境に `DOCLING_DEVICE=cpu` を指定して再起動できます。
+
+Terminal API ブリッジは `mise bootstrap` では自動起動しません。利用する場合は、[導入・検証手順](docs/IMPLEMENTATION/terminal-api-operations.md)に従って読取専用照合サービスと VM 基盤を別途用意してください。既存の `dev.mise.open-terminal` が動いている場合は停止してください。
 
 ## LAN 公開と認証
 
-Caddy は `https://<ホストのIP>:8443/` を Open WebUI へ、`/v1/*` を vLLM へ転送します。SearXNG、Docling、Open Terminal は LAN へ転送しません。ホストのファイアウォールで 8443/tcp を許可した範囲からアクセスできます。
+Caddy は `https://<Spark の IP>:8443/` で Open WebUI を公開します。許可した LLM API 経路は、同じホストの `/llm-api/v1/` 配下に公開します。Spark に Open WebUI のサービスキーを配置すると、Caddy は LLM API を VLM ホストの LiteLLM へ転送します。また、Spark に `gateway.env` を配置すると、Caddy は `/internal-vllm/v1/*` を指定した VLM ホストからの接続に限って vLLM へ転送します。その他の API 経路、SearXNG、Docling、Open Terminal、LiteLLM の管理画面は公開しません。
 
-Caddy の証明書は内部 CA が発行します。クライアントで証明書を信頼する場合は、ホストの `~/.local/share/caddy/pki/authorities/local/root.crt` をそのクライアントの信頼ストアへ登録してください。OpenAI 互換クライアントには `https://<ホストのIP>:8443/v1` を API のベース URL として設定します。
+Caddy の証明書は内部 CA が発行します。クライアントで証明書を信頼する場合は、ホストの `~/.local/share/caddy/pki/authorities/local/root.crt` をそのクライアントの信頼ストアへ登録してください。OpenAI 互換クライアントには `https://<ホストのIP>:8443/llm-api/v1` を API のベース URL として設定します。
 
-Caddy 自体には追加の認証がありません。vLLM API には `~/.config/ai-stack/vllm.key` の Bearer キーが必要です。Open WebUI には管理者パスワードを設定し、不要ならサインアップを無効にしてください。SearXNG、vLLM のシークレットは初回起動時に `~/.config/ai-stack/` に権限 0600 で生成されます。
+Caddy 自体には追加の認証がありません。切り替え前は vLLM の Bearer キー、切り替え後は LiteLLM のユーザー別仮想キーが必要です。Open WebUI には管理者パスワードを設定し、不要ならサインアップを無効にしてください。シークレットは `~/.config/ai-stack/` に権限 0600 で保存します。
+
+## ユーザー別 API キー（LiteLLM）
+
+LiteLLM と PostgreSQL は **両方とも VLM ホスト**で動かします。Spark に DB の URL・パスワード・LiteLLM の管理キーを置きません。Spark には、vLLM の既存キーに加えて、Open WebUI 専用の仮想キー、VLM Gateway の公開証明書と接続先 IP を置きます。VLM ホストの 4001/tcp は Spark からの接続のみ許可し、PostgreSQL の 5432/tcp は LAN に公開しません。
+
+1. VLM ホストで `mise -E vlm bootstrap --prompt-vars` を実行し、そのホストの Gateway 用 LAN IP を入力します。保存済みの回答を変更するときは `mise -E vlm vars ai_stack_vlm_gateway_ip=<新しいIP>` を実行します。PostgreSQL は同じホストからだけ接続できます。
+
+2. Spark で `mise -E spark bootstrap --prompt-vars` を実行し、VLM ホストの Gateway 用 LAN IP を入力します。両ホストで同じ IP を指定してください。
+
+   Spark の `~/.config/ai-stack/vllm.key` を VLM ホストの `~/.config/ai-stack/spark-vllm.key` に、Spark Caddy の `~/.local/share/caddy/pki/authorities/local/root.crt` を VLM ホストの `~/.config/ai-stack/spark-caddy-ca.crt` に安全な経路でコピーします。Spark の Caddy を再起動して `/internal-vllm/v1/*` を有効にします。Spark の LAN アドレスで `https://<Spark の IP>:8443/internal-vllm/v1/models` が VLM ホストからだけ使えることを確認します。
+
+3. VLM ホストで `mise -E vlm run litellm:configure` を実行し、Spark の HTTPS 接続先、現在の vLLM モデル名、公開エイリアス（`glm` または `qwen`）を入力します。接続先は `https://<Spark の IP>:8443/internal-vllm` を指定します。設定は `~/.config/ai-stack/litellm.env` に保存されます。
+
+   ```dotenv
+   SPARK_VLLM_API_BASE=https://<Spark の IP>:8443/internal-vllm
+   SPARK_VLLM_MODEL=GLM-5.3-Flash-Uncensored-EXL3-2.51bpw
+   LITELLM_MODEL_ALIAS=glm
+   ```
+
+   `chmod 600 ~/.config/ai-stack/litellm.env ~/.config/ai-stack/spark-vllm.key` の後、VLM ホストで `mise -E vlm run litellm:setup` を実行します。LiteLLM は `https://<VLM_LAN_IP>:4001/v1` で利用できます。管理画面を別の端末から開く場合は `ssh -L 4000:127.0.0.1:4000 <VLM_SSH_HOST>` を実行し、その端末のブラウザで `http://127.0.0.1:4000/ui` を開きます。
+
+4. VLM ホストの `~/.config/ai-stack/open-webui.key` と `~/.config/ai-stack/postgres-server.crt` を Spark の同じ設定ディレクトリへコピーし、Spark で `systemctl --user restart dev.mise.caddy dev.mise.open-webui` を実行します。この時点で Spark の公開 `/llm-api/v1/*` は LiteLLM に切り替わり、Open WebUI も LiteLLM を使います。Gateway が止まっても vLLM へ自動迂回しません。戻す場合は Spark の `open-webui.key` を別名に移して両サービスを再起動し、Open WebUI に保存済みの接続設定も旧 URL とキーへ戻します。
+
+VLM ホストの LiteLLM 管理画面から利用者ごとの仮想キーを作成します。管理キーは `sk-` に同ホストの `~/.config/ai-stack/litellm-master.key` の値を続けたものです。利用者のキーには `glm` と `qwen` を許可します。OpenAI 互換の LAN クライアントには、Spark の公開ベース URL `https://<Spark の IP>:8443/llm-api/v1` と各自の仮想キーを設定します。
+
+Claude Code は Anthropic Messages API を使用します。LiteLLM に接続する場合は、`/v1` を含まない公開ベース URL、仮想キー、起動中のモデル名を設定します。例えば、`glm` を使う場合は次のように指定します。
+
+```sh
+export ANTHROPIC_BASE_URL="https://<Spark の IP>:8443/llm-api"
+export ANTHROPIC_AUTH_TOKEN="<仮想キー>"
+export ANTHROPIC_MODEL="glm"
+claude
+```
+
+Open WebUI は共通の専用キーを使うため、WebUI の利用者別利用量は仮想キー集計では分離されません。管理画面に保存済みの Open WebUI 接続設定がある場合は、接続先を `http://127.0.0.1:4002/v1`、キーを `open-webui.key` の値、モデルを起動中の `glm` または `qwen` に変更してください。
+
+Spark の `VLLM_PROFILE` を切り替えたときは VLM ホストの `litellm.env` にある `SPARK_VLLM_MODEL` と `LITELLM_MODEL_ALIAS` も更新し、VLM ホストで `systemctl --user restart dev.mise.litellm` を実行します。
+
+推論の深さはリクエスト単位で選択します。Qwen は `reasoning_effort` の `low`、`medium`、`xhigh`、または `chat_template_kwargs.enable_thinking=false` を使用します。GLM は `chat_template_kwargs.reasoning_effort` の `low`、`high`、`max` を使用します。Open WebUI のモデルごとに Advanced Params または Model controls で設定します。
+
+| Open WebUI のモデル別選択肢 | 送信するパラメータと値 |
+| --- | --- |
+| `qwen`: Off | `chat_template_kwargs` = `{"enable_thinking":false}` |
+| `qwen`: Low / Medium / XHigh | `reasoning_effort` = `low` / `medium` / `xhigh` |
+| `glm`: Low / High / Max | `chat_template_kwargs` = `{"reasoning_effort":"low"}` / `{"reasoning_effort":"high"}` / `{"reasoning_effort":"max"}` |
+
+VLM ホストの PostgreSQL は毎日 03:45 にカスタム形式のダンプを保存し、最新 14 世代を残します。手動実行は `mise -E vlm run postgres:backup`、復元は LiteLLM を停止してから `pg_restore -h ~/.local/share/ai-stack/postgres -d litellm --clean --if-exists /path/to/backup.dump` です。DB・ロールと **VLM ホスト**の `litellm-salt.key` を対応させてください。
 
 ## 日常の運用とバックアップ
 

@@ -7,13 +7,24 @@
 	tls internal {
 		on_demand
 	}
+	handle /internal-vllm/* {
+		respond 404
+	}
 
-	# ここで認証しないのは、vLLM の --api-key (VLLM_API_KEY) が担うため。
+	# 切り替え前は vLLM が API 認証を担う。
 	# encode を掛けないのは、SSE を遅延させないため。
-	handle /v1/* {
+	@llm_api path /llm-api/v1/models /llm-api/v1/chat/completions /llm-api/v1/completions /llm-api/v1/responses /llm-api/v1/responses/* /llm-api/v1/embeddings
+	handle @llm_api {
+		uri strip_prefix /llm-api
 		reverse_proxy 127.0.0.1:8001 {
 			flush_interval -1
 		}
+	}
+	handle /llm-api/* {
+		respond 404
+	}
+	handle /v1/* {
+		respond 404
 	}
 
 	handle {

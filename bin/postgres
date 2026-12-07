@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/ai-stack"
+data_dir="${XDG_DATA_HOME:-$HOME/.local/share}/ai-stack/postgres"
+if [ -f "$cfg_dir/postgres.env" ]; then
+  # shellcheck source=/dev/null
+  . "$cfg_dir/postgres.env"
+fi
+POSTGRES_LISTEN_ADDRESS="${POSTGRES_LISTEN_ADDRESS:-127.0.0.1}"
+POSTGRES_SERVER_NAME="${POSTGRES_SERVER_NAME:-localhost}"
+POSTGRES_CLIENT_CIDR="${POSTGRES_CLIENT_CIDR:-}"
+pg_bin="$HOME/.nix-profile/bin"
+mkdir -p "$data_dir" "$cfg_dir"
+chmod 700 "$data_dir"
+if [ ! -s "$data_dir/PG_VERSION" ]; then
+  "$pg_bin/initdb" -D "$data_dir" --auth-local=peer --auth-host=scram-sha-256
+fi
+cert="$cfg_dir/postgres-server.crt"
+key="$cfg_dir/postgres-server.key"
+name_file="$cfg_dir/postgres-server.name"
+if [ ! -s "$cert" ] || [ ! -s "$key" ] || [ ! -f "$name_file" ] || [ "$(cat "$name_file")" != "v2:$POSTGRES_SERVER_NAME" ]; then
+  case "$POSTGRES_SERVER_NAME" in
+    *[!0-9.]* ) san="DNS:$POSTGRES_SERVER_NAME" ;;
+    * ) san="IP:$POSTGRES_SERVER_NAME" ;;
+  esac
+  (umask 077; openssl req -new -x509 -nodes -days 825 -newkey rsa:3072 \
+    -subj "/CN=$POSTGRES_SERVER_NAME" -addext "subjectAltName=DNS:localhost,IP:127.0.0.1,$san" \
+    -keyout "$key" -out "$cert")
+  printf 'v2:%s\n' "$POSTGRES_SERVER_NAME" > "$name_file"
+fi
+chmod 600 "$key"
+hba="$data_dir/ai-stack-pg_hba.conf"
+{
+  printf 'local all all peer\n'
+  if [ -n "$POSTGRES_CLIENT_CIDR" ]; then
+    printf 'hostssl litellm litellm %s scram-sha-256\n' "$POSTGRES_CLIENT_CIDR"
+  fi
+} > "$hba"
+echo "postgres: listen=$POSTGRES_LISTEN_ADDRESS client_cidr=${POSTGRES_CLIENT_CIDR:-disabled}"
+exec "$pg_bin/postgres" -D "$data_dir" \
+  -c "listen_addresses=$POSTGRES_LISTEN_ADDRESS" -c "ssl=on" \
+  -c "ssl_cert_file=$cert" -c "ssl_key_file=$key" \
+  -c "hba_file=$hba" -c "unix_socket_directories=$data_dir"

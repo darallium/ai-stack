@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+set -euo pipefail
+here=$(cd "$(dirname "$0")/.." && pwd)
+cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/ai-stack"
+if [ ! -s "$cfg_dir/litellm.env" ]; then
+  echo "litellm-setup: $cfg_dir/litellm.env missing; run mise -E vlm run litellm:configure, then mise -E vlm run litellm:setup"
+  exit 0
+fi
+if [ -s "$cfg_dir/open-webui.key" ]; then
+  echo 'litellm-setup: Open WebUI service key already exists'
+  exit 0
+fi
+systemctl --user restart dev.mise.litellm
+export LITELLM_MASTER_KEY="sk-$("$here/bin/_secret" litellm-master.key)"
+export LITELLM_SERVICE_KEY_PATH="$cfg_dir/open-webui.key"
+python3 - <<'PY'
+import json
+import os
+import time
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+base = 'http://127.0.0.1:4000'
+for attempt in range(60):
+    try:
+        with urlopen(base + '/health/readiness', timeout=2) as response:
+            if response.status == 200:
+                break
+    except (HTTPError, URLError):
+        pass
+    time.sleep(2)
+else:
+    raise SystemExit('litellm-setup: gateway did not become ready')
+body = json.dumps({'key_alias': 'open-webui', 'models': ['glm', 'qwen'],
+                   'key_type': 'llm_api'}).encode()
+request = Request(base + '/key/generate', data=body, method='POST', headers={
+    'Authorization': 'Bearer ' + os.environ['LITELLM_MASTER_KEY'],
+    'Content-Type': 'application/json',
+})
+with urlopen(request, timeout=20) as response:
+    key = json.load(response)['key']
+path = Path(os.environ['LITELLM_SERVICE_KEY_PATH'])
+fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+with os.fdopen(fd, 'w') as output:
+    output.write(key + '\n')
+PY
+echo "litellm-setup: copy $cfg_dir/open-webui.key and $cfg_dir/postgres-server.crt to Spark, then restart Caddy and Open WebUI there"

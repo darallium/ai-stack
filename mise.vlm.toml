@@ -1,5 +1,53 @@
+[vars.ai_stack_vlm_gateway_ip]
+required = "Run mise -E vlm bootstrap --prompt-vars to set this host's VLM Gateway LAN IP"
+prompt = "This VLM host's Gateway LAN IP"
+
+[vars.ai_stack_spark_vllm_api_base]
+default = ""
+prompt = "Spark vLLM HTTPS base URL ending in /internal-vllm"
+
+[vars.ai_stack_spark_vllm_model]
+default = ""
+prompt = "Spark vLLM model name"
+
+[vars.ai_stack_litellm_model_alias]
+default = ""
+prompt = "LiteLLM public model alias (glm or qwen)"
+
+[bootstrap.files."~/.config/ai-stack/postgres.env"]
+mode = "0600"
+template = true
+content = "POSTGRES_LISTEN_ADDRESS=127.0.0.1\nPOSTGRES_SERVER_NAME={{ vars.ai_stack_vlm_gateway_ip | quote }}\nPOSTGRES_CLIENT_CIDR=127.0.0.1/32\n"
+
+[bootstrap.hooks]
+pre-packages = "mkdir -p \"$HOME/.config/ai-stack\" && chmod 700 \"$HOME/.config/ai-stack\""
+
 [env]
 VLM_LAN_MODE = "1"
+
+[bootstrap.packages]
+"nix:postgresql_17" = "latest"
+"nix:openssl" = "latest"
+"nix:caddy" = "latest"
+
+[bootstrap.services.postgres]
+scope = "user"
+description = "PostgreSQL for LiteLLM virtual keys (VLM host)"
+command = "~/workdir/ai-stack/bin/postgres"
+restart = "on-failure"
+
+[bootstrap.services.litellm]
+scope = "user"
+description = "LiteLLM Gateway (127.0.0.1:4000, VLM host)"
+command = "~/workdir/ai-stack/bin/litellm"
+restart = "on-failure"
+requires_tools = true
+
+[bootstrap.services.caddy-vlm]
+scope = "user"
+description = "TLS ingress for LiteLLM (VLM LAN :4001)"
+command = "~/workdir/ai-stack/bin/caddy-vlm"
+restart = "on-failure"
 
 [bootstrap.services.vlm]
 scope = "user"
@@ -12,7 +60,22 @@ environment = { VLM_LAN_MODE = "1" }
 run = [
   "loginctl enable-linger \"$USER\" || echo 'WARN: enable-linger failed; services only run while logged in'",
   "bin/vlm-setup",
+  "bin/postgres-setup",
+  "bin/litellm-setup",
 ]
+
+[bootstrap.linux.systemd.units.backup-litellm-db]
+description = "Back up LiteLLM PostgreSQL"
+type = "oneshot"
+exec_start = "~/workdir/ai-stack/bin/backup-litellm-db"
+start = false
+wanted_by = []
+
+[bootstrap.linux.systemd.units.backup-litellm-db-daily]
+description = "Back up LiteLLM PostgreSQL daily"
+on_calendar = "*-*-* 03:45:00"
+persistent = true
+unit = "backup-litellm-db"
 
 [tasks.vlm]
 description = "Run the Qwen3-VL vision model in the foreground (LAN offload host)"
@@ -24,4 +87,20 @@ run = "bin/vlm-setup"
 
 [tasks.status]
 description = "Show daemon state"
-run = "systemctl --user --no-pager status dev.mise.vlm"
+run = "systemctl --user --no-pager status dev.mise.vlm dev.mise.postgres dev.mise.litellm dev.mise.caddy-vlm; systemctl --user list-timers --no-pager dev.mise.backup-litellm-db-daily.timer"
+
+[tasks.litellm]
+description = "Run LiteLLM Gateway on the VLM host"
+run = "bin/litellm"
+
+[tasks."litellm:setup"]
+description = "Create the Open WebUI LiteLLM service key"
+run = "bin/litellm-setup"
+
+[tasks."litellm:configure"]
+description = "Prompt for Spark upstream settings and create litellm.env"
+run = "bin/litellm-configure"
+
+[tasks."postgres:backup"]
+description = "Back up LiteLLM PostgreSQL now"
+run = "bin/backup-litellm-db"

@@ -1,0 +1,56 @@
+{
+	admin off
+	auto_https disable_redirects
+}
+
+:8443 {
+	tls internal {
+		on_demand
+	}
+	@internal_vllm {
+		path /internal-vllm/v1/*
+		remote_ip {$VLM_GATEWAY_IP}
+	}
+	handle @internal_vllm {
+		uri strip_prefix /internal-vllm
+		reverse_proxy 127.0.0.1:8001
+	}
+	handle /internal-vllm/* {
+		respond 404
+	}
+	@llm_api path /llm-api/v1/models /llm-api/v1/chat/completions /llm-api/v1/completions /llm-api/v1/responses /llm-api/v1/responses/* /llm-api/v1/embeddings /llm-api/v1/messages /llm-api/v1/messages/count_tokens
+	handle @llm_api {
+		uri strip_prefix /llm-api
+		reverse_proxy https://{$VLM_GATEWAY_IP}:4001 {
+			transport http {
+				tls_trust_pool file {$GATEWAY_CA_CERT}
+			}
+			flush_interval -1
+		}
+	}
+	handle /llm-api/* {
+		respond 404
+	}
+	handle /v1/* {
+		respond 404
+	}
+	handle {
+		encode zstd gzip
+		reverse_proxy 127.0.0.1:8080
+	}
+}
+
+http://127.0.0.1:4002 {
+	@llm_api path /v1/models /v1/chat/completions /v1/completions /v1/responses /v1/responses/* /v1/embeddings
+	handle @llm_api {
+		reverse_proxy https://{$VLM_GATEWAY_IP}:4001 {
+			transport http {
+				tls_trust_pool file {$GATEWAY_CA_CERT}
+			}
+			flush_interval -1
+		}
+	}
+	handle {
+		respond 404
+	}
+}

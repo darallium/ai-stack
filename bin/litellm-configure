@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/ai-stack"
+config="$cfg_dir/litellm.env"
+if [ -e "$config" ]; then
+  echo "litellm-configure: $config already exists; edit it to change the upstream" >&2
+  exit 1
+fi
+mise_bin="${MISE_BIN:-$HOME/.local/bin/mise}"
+"$mise_bin" -E vlm vars prompt ai_stack_spark_vllm_api_base ai_stack_spark_vllm_model ai_stack_litellm_model_alias
+export SPARK_VLLM_API_BASE="$("$mise_bin" -E vlm vars ai_stack_spark_vllm_api_base)"
+export SPARK_VLLM_MODEL="$("$mise_bin" -E vlm vars ai_stack_spark_vllm_model)"
+export LITELLM_MODEL_ALIAS="$("$mise_bin" -E vlm vars ai_stack_litellm_model_alias)"
+case "$SPARK_VLLM_API_BASE" in https://*/internal-vllm) ;; *) echo 'litellm-configure: Spark URL must be HTTPS and end in /internal-vllm' >&2; exit 1 ;; esac
+[ -n "$SPARK_VLLM_MODEL" ] || { echo 'litellm-configure: model name is empty' >&2; exit 1; }
+case "$LITELLM_MODEL_ALIAS" in glm|qwen) ;; *) echo 'litellm-configure: alias must be glm or qwen' >&2; exit 1 ;; esac
+mkdir -p "$cfg_dir"
+chmod 700 "$cfg_dir"
+export LITELLM_ENV_PATH="$config"
+python3 - <<'PY'
+import os
+import shlex
+from pathlib import Path
+
+path = Path(os.environ['LITELLM_ENV_PATH'])
+values = ('SPARK_VLLM_API_BASE', 'SPARK_VLLM_MODEL', 'LITELLM_MODEL_ALIAS')
+content = ''.join(f'{name}={shlex.quote(os.environ[name])}\n' for name in values)
+fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+with os.fdopen(fd, 'w') as output:
+    output.write(content)
+PY
+echo "litellm-configure: wrote $config; run mise -E vlm run litellm:setup after copying Spark's vllm.key and Caddy CA certificate"

@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+here=$(cd "$(dirname "$0")/.." && pwd)
+cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/ai-stack"
+# shellcheck source=/dev/null
+. "$cfg_dir/postgres.env"
+export VLM_GATEWAY_IP="$POSTGRES_SERVER_NAME"
+export VLM_GATEWAY_CERT="$cfg_dir/postgres-server.crt"
+export VLM_GATEWAY_KEY="$cfg_dir/postgres-server.key"
+exec "$HOME/.nix-profile/bin/caddy" run --config "$here/caddy/Caddyfile.vlm" --adapter caddyfile

@@ -1,5 +1,17 @@
 # mise.toml に置かないのは、Spark 以外のホストの mise bootstrap でインストール・登録させないため
 
+[vars.ai_stack_vlm_gateway_ip]
+required = "Run mise -E spark bootstrap --prompt-vars to set the VLM Gateway LAN IP"
+prompt = "VLM Gateway LAN IP (for Spark Caddy)"
+
+[bootstrap.files."~/.config/ai-stack/gateway.env"]
+mode = "0600"
+template = true
+content = "VLM_GATEWAY_IP={{ vars.ai_stack_vlm_gateway_ip | quote }}\n"
+
+[bootstrap.hooks]
+pre-packages = "mkdir -p \"$HOME/.config/ai-stack\" && chmod 700 \"$HOME/.config/ai-stack\""
+
 [bootstrap.packages]
 "nix:searxng" = "latest"
 "nix:caddy" = "latest"

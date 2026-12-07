@@ -12,7 +12,7 @@ export DOCLING_SERVE_ENABLE_REMOTE_SERVICES=true
 # Open WebUI の設定 (DB に保存される DOCLING_PARAMS) に触れずに済む。
 # generation_config の max_new_tokens を指定するのは、既定の 200 では詳細な説明が途中で切れるため
 prompt='Describe the image in detail. Extract visible text, numerical values, labels, diagrams, relationships, and technical information. Preserve exact values and units. Do not invent information.'
-DOCLING_SERVE_CUSTOM_PICTURE_DESCRIPTION_PRESETS=$(printf '{"qwen3-vl":{"model_spec":{"name":"%s","default_repo_id":"%s","prompt":"%s","response_format":"plaintext"},"prompt":"%s","generation_config":{"max_new_tokens":1024,"do_sample":false},"engine_options":{"engine_type":"api","url":"%s","headers":{"Authorization":"Bearer %s"},"params":{"model":"%s"},"timeout":180}}}' \
+DOCLING_SERVE_CUSTOM_PICTURE_DESCRIPTION_PRESETS=$(printf '{"qwen3-vl":{"model_spec":{"name":"%s","default_repo_id":"%s","prompt":"%s","response_format":"plaintext"},"prompt":"%s","generation_config":{"max_new_tokens":2048,"do_sample":false},"engine_options":{"engine_type":"api","url":"%s","headers":{"Authorization":"Bearer %s"},"params":{"model":"%s"},"timeout":180}}}' \
   "$VLM_SERVED_NAME" "$VLM_MODEL_ID" "$prompt" "$prompt" "$VLM_URL" "$VLM_API_KEY" "$VLM_SERVED_NAME")
 export DOCLING_SERVE_CUSTOM_PICTURE_DESCRIPTION_PRESETS
 export DOCLING_SERVE_DEFAULT_PICTURE_DESCRIPTION_PRESET=qwen3-vl
@@ -21,6 +21,20 @@ export PYTHONFAULTHANDLER=1
 # share_models を false にしないのは、ワーカー数倍のメモリを使うため。UVICORN_WORKERS を 1 から増やさないのは、
 # local engine では複数 uvicorn worker だと非同期タスクが 404 になる既知の問題があるため
 export DOCLING_SERVE_ENG_LOC_SHARE_MODELS=true
-# CUDA 版 torch にしないのは、数 GB あるうえ CPU 版でも aarch64 で安定して動くため
+# Spark では CUDA 13 版 PyTorch と Docling の CUDA 推論を使う。
+# GPU のないホストでは従来どおり CPU 版を使う。DOCLING_DEVICE=cpu で戻せる。
+if [ -z "${DOCLING_DEVICE:-}" ]; then
+  if is_spark; then
+    DOCLING_DEVICE=cuda
+  else
+    DOCLING_DEVICE=cpu
+  fi
+fi
+export DOCLING_DEVICE
+case "$DOCLING_DEVICE" in
+  cuda*) torch_backend=cu130 ;;
+  cpu) torch_backend=cpu ;;
+  *) echo "docling: unsupported DOCLING_DEVICE=$DOCLING_DEVICE (use cpu or cuda)" >&2; exit 1 ;;
+esac
 exec "$HOME/.local/bin/mise" -C "$here" exec -- \
-  uvx --torch-backend cpu --with easyocr docling-serve@1.41.0 run --host 127.0.0.1 --port 5001
+  uvx --torch-backend "$torch_backend" --with easyocr docling-serve@1.41.0 run --host 127.0.0.1 --port 5001

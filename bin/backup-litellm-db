@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+data_dir="${XDG_DATA_HOME:-$HOME/.local/share}/ai-stack"
+dest="$data_dir/backups/litellm"
+mkdir -p "$dest"
+ts=$(date +%Y%m%d-%H%M%S)
+tmp="$dest/.$ts.dump"
+trap 'rm -f "$tmp"' EXIT
+"$HOME/.nix-profile/bin/pg_dump" -h "$data_dir/postgres" -Fc -f "$tmp" litellm
+chmod 600 "$tmp"
+mv "$tmp" "$dest/$ts.dump"
+trap - EXIT
+find "$dest" -maxdepth 1 -type f -name '*.dump' | sort | head -n -14 | xargs -r rm -f --
+echo "backup done: $dest/$ts.dump"

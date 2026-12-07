@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+set -euo pipefail
+here=$(cd "$(dirname "$0")/.." && pwd)
+cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/ai-stack"
+if [ ! -s "$cfg_dir/litellm.env" ]; then
+  echo "litellm: configure $cfg_dir/litellm.env first" >&2
+  exit 0
+fi
+# shellcheck source=/dev/null
+. "$cfg_dir/litellm.env"
+: "${SPARK_VLLM_API_BASE:?set SPARK_VLLM_API_BASE in litellm.env}"
+: "${SPARK_VLLM_MODEL:?set SPARK_VLLM_MODEL in litellm.env}"
+: "${LITELLM_MODEL_ALIAS:?set LITELLM_MODEL_ALIAS in litellm.env}"
+case "$SPARK_VLLM_API_BASE" in https://*/internal-vllm) ;; *) echo 'litellm: SPARK_VLLM_API_BASE must be an HTTPS /internal-vllm URL' >&2; exit 1 ;; esac
+case "$LITELLM_MODEL_ALIAS" in glm|qwen) ;; *) echo 'litellm: LITELLM_MODEL_ALIAS must be glm or qwen' >&2; exit 1 ;; esac
+[ -s "$cfg_dir/spark-vllm.key" ] || { echo "litellm: missing $cfg_dir/spark-vllm.key" >&2; exit 1; }
+[ -s "$cfg_dir/spark-caddy-ca.crt" ] || { echo "litellm: missing $cfg_dir/spark-caddy-ca.crt" >&2; exit 1; }
+# shellcheck source=/dev/null
+. "$cfg_dir/postgres.env"
+db_password=$(cat "$cfg_dir/litellm-db.password")
+DATABASE_URL="postgresql://litellm:$db_password@127.0.0.1:5432/litellm?sslmode=verify-full&sslrootcert=$cfg_dir/postgres-server.crt"
+VLLM_API_KEY=$(cat "$cfg_dir/spark-vllm.key")
+LITELLM_MASTER_KEY="sk-$("$here/bin/_secret" litellm-master.key)"
+LITELLM_SALT_KEY=$("$here/bin/_secret" litellm-salt.key)
+system_ca=/etc/ssl/certs/ca-certificates.crt
+[ -s "$system_ca" ] || { echo "litellm: missing $system_ca" >&2; exit 1; }
+SSL_CERT_FILE="$cfg_dir/litellm-ca-bundle.crt"
+cat "$system_ca" "$cfg_dir/spark-caddy-ca.crt" > "$SSL_CERT_FILE"
+chmod 600 "$SSL_CERT_FILE"
+export DATABASE_URL VLLM_API_KEY LITELLM_MASTER_KEY LITELLM_SALT_KEY SSL_CERT_FILE
+config="$cfg_dir/litellm-config.json"
+export SPARK_VLLM_API_BASE SPARK_VLLM_MODEL LITELLM_MODEL_ALIAS LITELLM_CONFIG_PATH="$config"
+python3 - <<'PY'
+import json
+import os
+from pathlib import Path
+
+config = {
+    'model_list': [{
+        'model_name': os.environ['LITELLM_MODEL_ALIAS'],
+        'litellm_params': {
+            'model': 'hosted_vllm/' + os.environ['SPARK_VLLM_MODEL'],
+            'api_base': os.environ['SPARK_VLLM_API_BASE'] + '/v1',
+            'api_key': 'os.environ/VLLM_API_KEY',
+            'allowed_openai_params': ['reasoning_effort', 'chat_template_kwargs'],
+        },
+    }],
+    'general_settings': {
+        'master_key': 'os.environ/LITELLM_MASTER_KEY',
+        'database_url': 'os.environ/DATABASE_URL',
+    },
+}
+path = Path(os.environ['LITELLM_CONFIG_PATH'])
+path.write_text(json.dumps(config, indent=2) + '\n')
+path.chmod(0o600)
+PY
+cd "$HOME"
+litellm_package='litellm[proxy,extra_proxy]==1.110.3'
+prisma_package='prisma==0.12.0'
+"$HOME/.local/bin/mise" -C "$here" exec -- \
+  uvx --python 3.11 --from "$litellm_package" --with "$prisma_package" python - <<'PY'
+import subprocess
+from pathlib import Path
+
+import litellm_proxy_extras
+
+schema = Path(litellm_proxy_extras.__file__).with_name('schema.prisma')
+subprocess.run(['prisma', 'generate', '--schema', str(schema)], check=True)
+PY
+exec "$HOME/.local/bin/mise" -C "$here" exec -- \
+  uvx --python 3.11 --from "$litellm_package" --with "$prisma_package" \
+  litellm --config "$config" --host 127.0.0.1 --port 4000

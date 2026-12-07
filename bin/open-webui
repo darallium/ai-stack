@@ -4,8 +4,14 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 cd "$HOME"
 export DATA_DIR="$HOME/.open-webui"
 export ENABLE_OLLAMA_API=false
-export OPENAI_API_BASE_URL="http://127.0.0.1:8001/v1"
-OPENAI_API_KEY=$("$here/bin/_secret" vllm.key)
+cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/ai-stack"
+if [ -s "$cfg_dir/open-webui.key" ]; then
+  export OPENAI_API_BASE_URL="http://127.0.0.1:4002/v1"
+  OPENAI_API_KEY=$(cat "$cfg_dir/open-webui.key")
+else
+  export OPENAI_API_BASE_URL="http://127.0.0.1:8001/v1"
+  OPENAI_API_KEY=$("$here/bin/_secret" vllm.key)
+fi
 export OPENAI_API_KEY
 export ENABLE_WEB_SEARCH=true
 export WEB_SEARCH_ENGINE=searxng

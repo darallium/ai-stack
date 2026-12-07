@@ -1,4 +1,23 @@
 #!/bin/sh
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
-exec "$HOME/.nix-profile/bin/caddy" run --config "$here/caddy/Caddyfile" --adapter caddyfile
+cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/ai-stack"
+gateway_env="$cfg_dir/gateway.env"
+if [ -f "$gateway_env" ]; then
+  # shellcheck source=/dev/null
+  . "$gateway_env"
+  : "${VLM_GATEWAY_IP:?caddy: set VLM_GATEWAY_IP in $gateway_env}"
+  export VLM_GATEWAY_IP
+fi
+if [ -s "$cfg_dir/open-webui.key" ]; then
+  [ -f "$gateway_env" ] || { echo "caddy: missing $gateway_env" >&2; exit 1; }
+  GATEWAY_CA_CERT="$cfg_dir/postgres-server.crt"
+  [ -s "$GATEWAY_CA_CERT" ] || { echo "caddy: missing $GATEWAY_CA_CERT" >&2; exit 1; }
+  export GATEWAY_CA_CERT
+  config="$here/caddy/Caddyfile.gateway"
+elif [ -f "$gateway_env" ]; then
+  config="$here/caddy/Caddyfile.upstream"
+else
+  config="$here/caddy/Caddyfile"
+fi
+exec "$HOME/.nix-profile/bin/caddy" run --config "$config" --adapter caddyfile
