@@ -124,9 +124,24 @@ Terminal API ブリッジは `mise bootstrap` では自動起動しません。�
 
 Caddy は `https://<Spark の IP>:8443/` で Open WebUI を公開します。許可した LLM API 経路は、同じホストの `/llm-api/v1/` 配下に公開します。Spark に Open WebUI のサービスキーを配置すると、Caddy は LLM API を VLM ホストの LiteLLM へ転送します。また、Spark に `gateway.env` を配置すると、Caddy は `/internal-vllm/v1/*` を指定した VLM ホストからの接続に限って vLLM へ転送します。その他の API 経路、SearXNG、Docling、Open Terminal、LiteLLM の管理画面は公開しません。
 
-Caddy の証明書は内部 CA が発行します。クライアントで証明書を信頼する場合は、ホストの `~/.local/share/caddy/pki/authorities/local/root.crt` をそのクライアントの信頼ストアへ登録してください。OpenAI 互換クライアントには `https://<ホストのIP>:8443/llm-api/v1` を API のベース URL として設定します。
+Spark では `mise -E spark bootstrap` が UFW を導入・有効化し、受信は既定で拒否して SSH の 22/tcp と Caddy の 8443/tcp を許可します。SSH が別ポートの場合は、実行前に `mise.spark.toml` の `spark-ssh` ルールを変更してください。適用内容は `mise -E spark bootstrap firewall apply --dry-run` で確認できます。既存の UFW ルールは保持されます。
 
-Caddy 自体には追加の認証がありません。切り替え前は vLLM の Bearer キー、切り替え後は LiteLLM のユーザー別仮想キーが必要です。Open WebUI には管理者パスワードを設定し、不要ならサインアップを無効にしてください。シークレットは `~/.config/ai-stack/` に権限 0600 で保存します。
+OpenAI 互換クライアントには `https://<Spark の IP>:8443/llm-api/v1` を API のベース URL として設定します。Caddy 自体には追加の認証がありません。切り替え前は vLLM の Bearer キー、切り替え後は LiteLLM のユーザー別仮想キーが必要です。Open WebUI には管理者パスワードを設定し、不要ならサインアップを無効にしてください。シークレットは `~/.config/ai-stack/` に権限 0600 で保存します。
+
+### TLS 証明書
+
+HTTPS の接続先ごとに、信頼する証明書が異なります。Spark の公開 Caddy（`:8443`）は内部 CA が発行した証明書を使います。VLM ホストの Caddy（`:4001`）は `postgres-server.crt` を使います。この証明書は同じホストの PostgreSQL と兼用です。
+
+| 接続 | 接続元で信頼する証明書 |
+| --- | --- |
+| LAN クライアント → Spark の Caddy（`:8443`） | Spark の `~/.local/share/caddy/pki/authorities/local/root.crt` |
+| VLM ホストの LiteLLM → Spark の Caddy（`/internal-vllm/v1/*`） | 上記の Spark のルート証明書を VLM ホストの `~/.config/ai-stack/spark-caddy-ca.crt` にコピーしたもの |
+| Spark の Caddy → VLM ホストの Caddy（`:4001`） | VLM ホストの `~/.config/ai-stack/postgres-server.crt` を Spark の同じパスにコピーしたもの |
+| VLM ホストの LiteLLM → 同じホストの PostgreSQL | VLM ホストの `~/.config/ai-stack/postgres-server.crt` |
+
+ブラウザや Claude Code など、Spark の HTTPS 入口を使う LAN クライアントには、Spark のルート証明書をコピーして信頼ストアに登録します。`curl` では `--cacert <コピーした Spark の root.crt>` を指定して検証できます。VLM ホストの Caddy は Spark と異なり、Caddy の内部 CA を使いません。VLM ホストの `~/.local/share/caddy/pki/authorities/local/root.crt` を Spark にコピーしても、`:4001` の検証には使われません。
+
+証明書を更新した場合は、接続元に置いたコピーも更新してください。VLM ホストの `postgres-server.crt` が変わった場合は、Spark のコピーを更新して Spark の Caddy を再起動します。Spark の内部 CA が変わった場合は、VLM ホストと LAN クライアントに置いたルート証明書を更新します。
 
 ## ユーザー別 API キー（LiteLLM）
 
@@ -136,7 +151,7 @@ LiteLLM と PostgreSQL は **両方とも VLM ホスト**で動かします。Sp
 
 2. Spark で `mise -E spark bootstrap --prompt-vars` を実行し、VLM ホストの Gateway 用 LAN IP を入力します。両ホストで同じ IP を指定してください。
 
-   Spark の `~/.config/ai-stack/vllm.key` を VLM ホストの `~/.config/ai-stack/spark-vllm.key` に、Spark Caddy の `~/.local/share/caddy/pki/authorities/local/root.crt` を VLM ホストの `~/.config/ai-stack/spark-caddy-ca.crt` に安全な経路でコピーします。Spark の Caddy を再起動して `/internal-vllm/v1/*` を有効にします。Spark の LAN アドレスで `https://<Spark の IP>:8443/internal-vllm/v1/models` が VLM ホストからだけ使えることを確認します。
+   Spark の `~/.config/ai-stack/vllm.key` を VLM ホストの `~/.config/ai-stack/spark-vllm.key` にコピーします。Spark の `~/.local/share/caddy/pki/authorities/local/root.crt` も、VLM ホストの `~/.config/ai-stack/spark-caddy-ca.crt` に安全な経路でコピーします。これは LiteLLM が Spark の HTTPS 証明書を検証するために必要です。Spark の Caddy を再起動して `/internal-vllm/v1/*` を有効にします。Spark の LAN アドレスで `https://<Spark の IP>:8443/internal-vllm/v1/models` が VLM ホストからだけ使えることを確認します。
 
 3. VLM ホストで `mise -E vlm run litellm:configure` を実行し、Spark の HTTPS 接続先、現在の vLLM モデル名、公開エイリアス（`glm` または `qwen`）を入力します。接続先は `https://<Spark の IP>:8443/internal-vllm` を指定します。設定は `~/.config/ai-stack/litellm.env` に保存されます。
 
@@ -148,7 +163,7 @@ LiteLLM と PostgreSQL は **両方とも VLM ホスト**で動かします。Sp
 
    `chmod 600 ~/.config/ai-stack/litellm.env ~/.config/ai-stack/spark-vllm.key` の後、VLM ホストで `mise -E vlm run litellm:setup` を実行します。LiteLLM は `https://<VLM_LAN_IP>:4001/v1` で利用できます。管理画面を別の端末から開く場合は `ssh -L 4000:127.0.0.1:4000 <VLM_SSH_HOST>` を実行し、その端末のブラウザで `http://127.0.0.1:4000/ui` を開きます。
 
-4. VLM ホストの `~/.config/ai-stack/open-webui.key` と `~/.config/ai-stack/postgres-server.crt` を Spark の同じ設定ディレクトリへコピーし、Spark で `systemctl --user restart dev.mise.caddy dev.mise.open-webui` を実行します。この時点で Spark の公開 `/llm-api/v1/*` は LiteLLM に切り替わり、Open WebUI も LiteLLM を使います。Gateway が止まっても vLLM へ自動迂回しません。戻す場合は Spark の `open-webui.key` を別名に移して両サービスを再起動し、Open WebUI に保存済みの接続設定も旧 URL とキーへ戻します。
+4. VLM ホストの `~/.config/ai-stack/open-webui.key` と `~/.config/ai-stack/postgres-server.crt` を Spark の同じ設定ディレクトリへコピーします。Spark の Caddy は、この `.crt` で VLM ホストの Caddy（`:4001`）を検証します。Spark で `systemctl --user restart dev.mise.caddy dev.mise.open-webui` を実行します。この時点で Spark の公開 `/llm-api/v1/*` は LiteLLM に切り替わり、Open WebUI も LiteLLM を使います。Gateway が止まっても vLLM へ自動迂回しません。戻す場合は Spark の `open-webui.key` を別名に移して両サービスを再起動し、Open WebUI に保存済みの接続設定も旧 URL とキーへ戻します。
 
 VLM ホストの LiteLLM 管理画面から利用者ごとの仮想キーを作成します。管理キーは `sk-` に同ホストの `~/.config/ai-stack/litellm-master.key` の値を続けたものです。利用者のキーには `glm` と `qwen` を許可します。OpenAI 互換の LAN クライアントには、Spark の公開ベース URL `https://<Spark の IP>:8443/llm-api/v1` と各自の仮想キーを設定します。
 

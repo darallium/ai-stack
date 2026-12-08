@@ -44,6 +44,10 @@ config = {
             'api_key': 'os.environ/VLLM_API_KEY',
             'allowed_openai_params': ['reasoning_effort', 'chat_template_kwargs'],
         },
+        'model_info': {
+            'input_cost_per_token': 0.0000005,
+            'output_cost_per_token': 0.000002,
+        },
     }],
     'general_settings': {
         'master_key': 'os.environ/LITELLM_MASTER_KEY',

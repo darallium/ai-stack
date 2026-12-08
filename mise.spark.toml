@@ -13,11 +13,31 @@ content = "VLM_GATEWAY_IP={{ vars.ai_stack_vlm_gateway_ip | quote }}\n"
 pre-packages = "mkdir -p \"$HOME/.config/ai-stack\" && chmod 700 \"$HOME/.config/ai-stack\""
 
 [bootstrap.packages]
+"apt:ufw" = "latest"
 "nix:searxng" = "latest"
 "nix:caddy" = "latest"
 # vLLM: ランタイムの取り出し (Docker デーモン不要) と FlashInfer JIT 用
 "nix:crane" = "latest"
 "nix:ninja" = "latest"
+
+[bootstrap.linux.firewall]
+backend = "ufw"
+state = "enabled"
+default_incoming = "deny"
+default_outgoing = "allow"
+
+[[bootstrap.linux.firewall.rules]]
+name = "spark-ssh"
+# SSH が別ポートなら、bootstrap 前にこの値を変更する
+port = 22
+protocol = "tcp"
+action = "allow"
+
+[[bootstrap.linux.firewall.rules]]
+name = "spark-caddy"
+port = 8443
+protocol = "tcp"
+action = "allow"
 
 [bootstrap.services.searxng]
 scope = "user"
