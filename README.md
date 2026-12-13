@@ -87,7 +87,7 @@ Spark では一度に 1 モデルを起動します。`mise bootstrap` は既定
 | プロファイル | モデル | ランタイム | 主な既定値 |
 | --- | --- | --- | --- |
 | `glm` | `MikeRoz/GLM-5.3-Flash-Uncensored-2.51bpw-h6-exl3` | one-spark の公開イメージから取り出した vLLM | 文脈長 65,536、FP8 KV、投機的デコードなし |
-| `qwen` | `SC117/Qwen4-35B-A3B-abliterated-UD-GGUF` の `UD-Q5_K_XL` | Project Maya v1.2.16 の `maya-qwen4moe`（GGUF をそのまま読む） | 文脈長 131,072、Q8 KV、モデル内蔵の MTP ブロックで投機的デコード、画像入力あり、同時に 1 リクエストずつ処理 |
+| `qwen` | `SC117/Qwen4-35B-A3B-abliterated-UD-GGUF` の `UD-Q5_K_XL` | Project Maya v1.2.16 の `maya-qwen4moe`（GGUF をそのまま読む） | 文脈長 131,072、Q8 KV、モデル内蔵の MTP ブロックで投機的デコード、画像入力あり（画像エンコーダーは CPU で実行）、同時に 1 リクエストずつ処理 |
 
 切り替えるときは `~/.config/ai-stack/vllm.env` の `VLLM_PROFILE` を編集し、vLLM を再起動します。例えば Qwen を起動する設定は次のとおりです。
 
