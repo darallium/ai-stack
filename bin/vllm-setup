@@ -21,6 +21,7 @@ declare -A rebuilt_profiles=()
 # 結果を戻り値でなく rebuilt_profiles で返すのは、if の条件部で呼ぶと関数内の set -e が効かなくなるため
 download_model() {
   local profile=$1 id=$2 rev=$3 dir=$4 need_gib=$5 avail
+  shift 5
   if [ -f "$dir/REVISION" ] && [ "$(cut -d' ' -f1 "$dir/REVISION")" = "$rev" ]; then
     echo "already downloaded: $id @ $rev"
     return 0
@@ -32,10 +33,18 @@ download_model() {
     echo "WARN: only ${avail} GiB free on $(df --output=target "$dir" | tail -1); $id needs about $need_gib GiB" >&2
   fi
   "$mise" -C "$here" exec -- \
-    uvx --from 'huggingface_hub==2.5.0' hf download "$id" --revision "$rev" --local-dir "$dir"
+    uvx --from 'huggingface_hub==2.5.0' hf download "$id" "$@" --revision "$rev" --local-dir "$dir"
   if find "$dir" -type f \( -name '*.incomplete' -o -name '*.part' \) -print -quit | grep -q .; then
     echo "vllm-setup: incomplete download artifacts remain in $dir; rerun" >&2
     exit 1
+  fi
+  if [ -f "$dir/SHA256SUMS.txt" ]; then
+    echo "verifying the downloaded files against SHA256SUMS.txt"
+    # --ignore-missing を付けるのは、一覧には取得しない他の量子化のファイルも載っているため
+    if ! (cd "$dir" && sha256sum --check --ignore-missing --quiet SHA256SUMS.txt); then
+      echo "vllm-setup: sha256 mismatch in $dir (above); delete the listed file and rerun" >&2
+      exit 1
+    fi
   fi
   printf '%s  %s\n' "$rev" "$id" > "$dir/REVISION"
 }
@@ -103,90 +112,66 @@ PY
   download_model glm "$GLM_MODEL_ID" "$GLM_MODEL_REVISION" "$GLM_MODEL_DIR" 100
 }
 
-fetch_src() {
-  local name=$1 github_repo=$2 commit=$3
-  local dst="$QWEN_SRC/$name"
-  if [ -f "$dst/.rev" ] && [ "$(cat "$dst/.rev")" = "$commit" ]; then
-    return
-  fi
-  rm -rf "$dst" "$dst.new"
-  mkdir -p "$dst.new"
-  curl -fsSL "https://codeload.github.com/$github_repo/tar.gz/$commit" | tar -xz -C "$dst.new" --strip-components=1
-  printf '%s' "$commit" > "$dst.new/.rev"
-  mv "$dst.new" "$dst"
-}
-
 setup_qwen() {
-  local py="$QWEN_VENV/bin/python" plugin="$QWEN_SRC/vllm-exl3" vllm_dir jobs p
-  qpip() { "$mise" -C "$here" exec -- uv pip install --python "$py" "$@"; }
+  local maya="$QWEN_MAYA_DIR" link="$QWEN_QUANT_DIR/$QWEN_MMPROJ" prev="" backends
 
-  if [ -f "$QWEN_STAMP" ] && [ "$(cat "$QWEN_STAMP")" = "$QWEN_RUNTIME_ID" ]; then
-    echo "== qwen runtime: ready ($QWEN_RUNTIME_ID)"
+  echo "== qwen 1/4 model: $QWEN_MODEL_ID $QWEN_QUANT -> $QWEN_MODEL_DIR (resumable)"
+  download_model qwen "$QWEN_MODEL_ID" "$QWEN_MODEL_REVISION" "$QWEN_MODEL_DIR" 46 "${QWEN_FILES[@]}"
+  # リンクを置くのは、Maya が自前 GGUF の mmproj をシャードと同じフォルダからしか探さないため
+  [ -e "$link" ] || ln -sfn "../$QWEN_MMPROJ" "$link"
+
+  echo "== qwen 2/4 Project Maya source: $QWEN_MAYA_REPO @ $QWEN_MAYA_REV"
+  [ -d "$maya/.git" ] || git clone --quiet --filter=blob:none --no-checkout "$QWEN_MAYA_REPO" "$maya"
+  if [ "$(git -C "$maya" rev-parse --verify --quiet HEAD || true)" != "$QWEN_MAYA_REV" ]; then
+    git -C "$maya" cat-file -e "$QWEN_MAYA_REV^{commit}" 2>/dev/null \
+      || git -C "$maya" fetch --quiet --filter=blob:none origin "$QWEN_MAYA_REV"
+    git -C "$maya" checkout --quiet --detach "$QWEN_MAYA_REV"
+  fi
+
+  echo "== qwen 3/4 Project Maya setup: maya-qwen4moe build, tokenizer, config ($QWEN_SETUP_ID)"
+  [ -f "$QWEN_STAMP" ] && prev=$(cat "$QWEN_STAMP")
+  if [ "$prev" = "$QWEN_SETUP_ID" ] && [ -x "$QWEN_ENGINE" ] && [ -f "$QWEN_MAYA_CONFIG" ]; then
+    echo "already set up"
   else
     rebuilt_profiles[qwen]=1
     rm -f "$QWEN_STAMP"
-    mkdir -p "$QWEN_SRC"
-
-    echo "== qwen 1/6 venv (Python 3.12, uv managed) + vllm==$QWEN_VLLM_VERSION"
-    [ -x "$py" ] || "$mise" -C "$here" exec -- uv venv --managed-python --python 3.12 "$QWEN_VENV"
-    qpip "vllm==$QWEN_VLLM_VERSION" setuptools wheel ninja
-
-    echo "== qwen 2/6 sources: exllamav3 @ $QWEN_EXLLAMAV3_REV, vllm-exl3 @ $QWEN_PLUGIN_REV"
-    fetch_src exllamav3 turboderp-org/exllamav3 "$QWEN_EXLLAMAV3_REV"
-    fetch_src vllm-exl3 vcruz305/vllm-exl3 "$QWEN_PLUGIN_REV"
-
-    echo "== qwen 3/6 build exllamav3 (CUDA extension for sm_121; takes a while)"
-    "$py" "$plugin/tools/patch_exllamav3_aarch64.py" "$QWEN_SRC/exllamav3/exllamav3/exllamav3_ext"
-    jobs="${MAX_JOBS:-}"
-    if [ -z "$jobs" ]; then
+    # 並列数を絞るだけで済ませないのは、Maya が nvcc のジョブ数を総メモリから決め、外から指定できないため
+    if [ ! -x "$QWEN_ENGINE" ] || [ "${prev%% *}" != "maya@$QWEN_MAYA_REV" ]; then
       if systemctl --user is-active --quiet dev.mise.vllm; then
-        jobs=2
-        echo "NOTE: dev.mise.vllm is running and holds most of the unified memory; compiling with MAX_JOBS=2"
-      else
-        jobs=8
+        echo "NOTE: stopping dev.mise.vllm so the engine build gets the unified memory it holds (restarted at the end)"
+        systemctl --user stop dev.mise.vllm
       fi
     fi
     (
-      export MAX_JOBS="$jobs" TORCH_CUDA_ARCH_LIST=12.1a
-      export PATH="$CUDA_HOME/bin:$HOME/.nix-profile/bin:$QWEN_VENV/bin:$PATH"
-      qpip --no-build-isolation --reinstall-package exllamav3 "$QWEN_SRC/exllamav3"
+      export PATH="$CUDA_HOME/bin:$PATH"
+      "$maya/maya.sh" --setup --yes --plain --no-start \
+        --model qwen4 --model-dir "$QWEN_QUANT_DIR" --qwen4moe-mtp builtin --drafting "$QWEN_DRAFTING" \
+        --context "$QWEN_MAX_MODEL_LEN" --ablation off --gpu 0 --host 127.0.0.1 --port 8001 \
+        --models-dir "$(dirname "$QWEN_MODEL_DIR")"
     )
+    [ -f "$QWEN_MAYA_CONFIG" ] || { echo "vllm-setup: Maya wrote no $QWEN_MAYA_CONFIG" >&2; exit 1; }
+    # model_name を CLI で渡さないのは、Maya にその指定先が無いため (再セットアップでも Maya はこの値を保つ)
+    "$maya/.venv/bin/python" -I - "$QWEN_MAYA_CONFIG" "$QWEN_SERVED_NAME" <<'PY'
+import json, sys
+from pathlib import Path
 
-    echo "== qwen 4/6 vllm-exl3 plugin"
-    qpip --no-deps --reinstall-package vllm-exl3 "$plugin"
-
-    echo "== qwen 5/6 patch vLLM for Qwen4Exp EXL3 (quant config for the n-gram table, vision qkv, MTP lm_head)"
-    vllm_dir=$("$py" -c 'import os, vllm; print(os.path.dirname(vllm.__file__))')
-    for p in patch_vllm_qwen4_ple.py patch_vllm_vision_split.py patch_vllm_mtp_lmhead.py; do
-      "$py" "$plugin/tools/patch_vllm_qwen4_exp/$p" "$vllm_dir"
-    done
-
-    echo "== qwen 6/6 import check"
-    "$py" - <<'PY'
-import torch, vllm, exllamav3_ext
-from vllm.plugins import load_general_plugins
-load_general_plugins()
-from vllm.model_executor.layers.quantization import get_quantization_config
-from vllm.model_executor.models import ModelRegistry
-get_quantization_config("exl3")
-assert "Qwen4ExpForConditionalGeneration" in ModelRegistry.get_supported_archs()
-assert (torch.version.cuda or "").startswith("13"), f"torch CUDA {torch.version.cuda}; expected 13.x"
-print("torch", torch.__version__, "| vllm", vllm.__version__, "| gpu", torch.cuda.get_device_name(0))
+path, name = Path(sys.argv[1]), sys.argv[2]
+cfg = json.loads(path.read_text(encoding="utf-8-sig"))
+cfg["model_name"] = name
+cfg["web_ui"] = False
+path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+print("model_name:", cfg["model_name"], "| args:", " ".join(map(str, cfg["args"])))
 PY
-    printf '%s' "$QWEN_RUNTIME_ID" > "$QWEN_STAMP"
   fi
 
-  echo "== qwen model: $QWEN_MODEL_ID -> $QWEN_MODEL_DIR (resumable)"
-  download_model qwen "$QWEN_MODEL_ID" "$QWEN_MODEL_REVISION" "$QWEN_MODEL_DIR" 75
-
-  echo "== qwen view for vLLM: $QWEN_VIEW_DIR"
-  if [ -f "$QWEN_VIEW_DIR/VIEW" ] && [ "$(cat "$QWEN_VIEW_DIR/VIEW")" = "$QWEN_VIEW_ID" ]; then
-    echo "already built"
-  else
-    rebuilt_profiles[qwen]=1
-    "$py" -I "$here/bin/_qwen_pack_view.py" "$QWEN_MODEL_DIR" "$QWEN_VIEW_DIR" \
-      "$plugin/tools/exl3_pack_tools" "$QWEN_VIEW_ID"
-  fi
+  echo "== qwen 4/4 engine check"
+  backends=$("$QWEN_ENGINE" --backends)
+  echo "maya-qwen4moe backends: $backends"
+  case " $backends " in
+    *" cuda "*) ;;
+    *) echo "vllm-setup: $QWEN_ENGINE was built without CUDA; see $maya/build-engine.log" >&2; exit 1 ;;
+  esac
+  printf '%s' "$QWEN_SETUP_ID" > "$QWEN_STAMP"
 }
 
 for p in $VLLM_SETUP_PROFILES; do

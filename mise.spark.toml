@@ -54,7 +54,7 @@ requires_tools = true
 
 [bootstrap.services.vllm]
 scope = "user"
-description = "vLLM GLM-5.3-Flash / Qwen3.8-Flash-Next EXL3, VLLM_PROFILE in vllm.env (127.0.0.1:8001)"
+description = "LLM API: GLM-5.3-Flash EXL3 on vLLM / Qwen4-35B-A3B GGUF on Project Maya, VLLM_PROFILE in vllm.env (127.0.0.1:8001)"
 command = "~/workdir/ai-stack/bin/vllm"
 restart = "on-failure"
 
@@ -110,7 +110,7 @@ description = "Run vLLM in the foreground"
 run = "bin/vllm"
 
 [tasks."vllm:setup"]
-description = "Prepare the vLLM runtimes and models for all profiles (glm, qwen), restarting vLLM only if needed"
+description = "Prepare the runtimes and models for all profiles (glm: vLLM, qwen: Project Maya), restarting the LLM service only if needed"
 run = "bin/vllm-setup"
 
 [tasks.docling]

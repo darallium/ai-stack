@@ -30,24 +30,31 @@ GLM_MODEL_ID="${GLM_MODEL_ID:-MikeRoz/GLM-5.3-Flash-Uncensored-2.51bpw-h6-exl3}"
 GLM_MODEL_REVISION="${GLM_MODEL_REVISION:-d6eb7f518c1a183f09bc677c1864b5a888625e27}"
 GLM_MODEL_DIR="${GLM_MODEL_DIR:-$HOME/models/$(basename "$GLM_MODEL_ID")}"
 
-QWEN_RUNTIME_DIR="${QWEN_RUNTIME_DIR:-$data_dir/vllm-qwen-runtime}"
-QWEN_VENV="$QWEN_RUNTIME_DIR/venv"
-QWEN_SRC="$QWEN_RUNTIME_DIR/src"
-QWEN_STAMP="$QWEN_RUNTIME_DIR/STAMP"
-QWEN_VLLM_VERSION=0.29.0
-QWEN_EXLLAMAV3_REV=ca13bdd83a1f4a74fd817b88f49509e0f22a9b07 # turboderp-org/exllamav3 v1.4.7
-QWEN_PLUGIN_REV=94c29ba25a66a7583bfa49546c783d3e70859cc6
-QWEN_RUNTIME_ID="vllm==$QWEN_VLLM_VERSION exllamav3@$QWEN_EXLLAMAV3_REV vllm-exl3@$QWEN_PLUGIN_REV"
-QWEN_MODEL_ID="${QWEN_MODEL_ID:-doth4580/Lygodactylus-FlashNext-Uncensored-3bpw-HermiHg-MTP}"
-QWEN_MODEL_REVISION="${QWEN_MODEL_REVISION:-efdfd76a78b46d95c3af36691e5bbdbbf87e0898}"
+# 旧 EXL3 版の vllm-qwen-runtime とモデルを消さないのは、ディスク上の削除を利用者の判断に委ねるため
+QWEN_MAYA_REPO=https://github.com/mw00/project-maya.git
+QWEN_MAYA_REV=58ad9406b09306780e809c23f8ec70463f398b73 # mw00/project-maya v1.2.16
+QWEN_MAYA_DIR="${QWEN_MAYA_DIR:-$data_dir/maya}"
+QWEN_MAYA_CONFIG="$QWEN_MAYA_DIR/maya-qwen4.json"
+QWEN_ENGINE="$QWEN_MAYA_DIR/build/maya-qwen4moe"
+QWEN_STAMP="$QWEN_MAYA_DIR/AI_STACK_SETUP"
+QWEN_MODEL_ID="${QWEN_MODEL_ID:-SC117/Qwen4-35B-A3B-abliterated-UD-GGUF}"
+QWEN_MODEL_REVISION="${QWEN_MODEL_REVISION:-4506910f25535c114bb2139213518677e6c1335e}"
 QWEN_MODEL_DIR="${QWEN_MODEL_DIR:-$HOME/models/$(basename "$QWEN_MODEL_ID")}"
-QWEN_VIEW_DIR="$QWEN_MODEL_DIR.vllm"
-# 末尾の view<N> はビューの作り方の版。_qwen_pack_view.py を変えたら上げる (既存のビューが作り直される)
-QWEN_VIEW_ID="$QWEN_MODEL_REVISION vllm-exl3@$QWEN_PLUGIN_REV view2"
-QWEN_RECIPE_MAX_GPU_UTIL=0.85
-QWEN_MTP_MAX_PROMPT_TOKENS=163840
+QWEN_QUANT=UD-Q5_K_XL
+QWEN_QUANT_DIR="$QWEN_MODEL_DIR/$QWEN_QUANT"
+QWEN_MMPROJ=mmproj-BF16.gguf
+QWEN_FILES=(
+  "$QWEN_QUANT/Qwen4-35B-A3B-abliterated-$QWEN_QUANT-00001-of-00002.gguf"
+  "$QWEN_QUANT/Qwen4-35B-A3B-abliterated-$QWEN_QUANT-00002-of-00002.gguf"
+  "$QWEN_MMPROJ"
+  SHA256SUMS.txt
+)
+# 旧 EXL3 版の公開名を引き継ぐのは、LiteLLM の SPARK_VLLM_MODEL を書き換えずに同じモデルとして扱わせるため
+QWEN_SERVED_NAME="${QWEN_SERVED_NAME:-Qwen3.8-Flash-Next-Uncensored-EXL3-3bpw}"
+QWEN_MAX_MODEL_LEN="${QWEN_MAX_MODEL_LEN:-131072}"
+# QWEN_SPEC_CONFIG (vLLM の JSON) を読み替えないのは、Maya の --drafting と値の意味が対応しないため
+QWEN_DRAFTING="${QWEN_DRAFTING:-mtp}"
 
-_qwen_spec='{"method":"mtp","num_speculative_tokens":3}'
 case "$VLLM_PROFILE" in
   glm)
     VLLM_SERVED_NAME="${VLLM_SERVED_NAME:-${GLM_SERVED_NAME:-GLM-5.3-Flash-Uncensored-EXL3-2.51bpw}}"
@@ -57,19 +64,26 @@ case "$VLLM_PROFILE" in
     VLLM_MAX_BATCHED_TOKENS="${VLLM_MAX_BATCHED_TOKENS:-${GLM_MAX_BATCHED_TOKENS:-7168}}"
     ;;
   qwen)
-    VLLM_SERVED_NAME="${VLLM_SERVED_NAME:-${QWEN_SERVED_NAME:-Qwen3.8-Flash-Next-Uncensored-EXL3-3bpw}}"
-    # 文脈長だけレシピの構成どおりにしないのは、QWEN_MTP_MAX_PROMPT_TOKENS を超えると MTP の受理率が 0 になるため
-    VLLM_MAX_MODEL_LEN="${VLLM_MAX_MODEL_LEN:-${QWEN_MAX_MODEL_LEN:-131072}}"
-    VLLM_GPU_UTIL="${VLLM_GPU_UTIL:-${QWEN_GPU_UTIL:-0.80}}"
-    VLLM_MAX_NUM_SEQS="${VLLM_MAX_NUM_SEQS:-${QWEN_MAX_NUM_SEQS:-4}}"
-    VLLM_MAX_BATCHED_TOKENS="${VLLM_MAX_BATCHED_TOKENS:-${QWEN_MAX_BATCHED_TOKENS:-}}"
-    VLLM_SPEC_CONFIG="${VLLM_SPEC_CONFIG:-${QWEN_SPEC_CONFIG:-$_qwen_spec}}"
+    QWEN_SERVED_NAME="${VLLM_SERVED_NAME:-$QWEN_SERVED_NAME}"
+    QWEN_MAX_MODEL_LEN="${VLLM_MAX_MODEL_LEN:-$QWEN_MAX_MODEL_LEN}"
+    VLLM_SERVED_NAME=$QWEN_SERVED_NAME
+    VLLM_MAX_MODEL_LEN=$QWEN_MAX_MODEL_LEN
     ;;
   *)
     echo "VLLM_PROFILE must be glm or qwen (got '$VLLM_PROFILE')" >&2
     return 1
     ;;
 esac
+
+case "$QWEN_DRAFTING" in
+  mtp | measure | off) ;;
+  *)
+    echo "QWEN_DRAFTING must be mtp, measure or off (got '$QWEN_DRAFTING')" >&2
+    return 1
+    ;;
+esac
+# 文脈長などを含めるのは、Maya はそれらを起動時でなくセットアップ時に設定ファイルへ書き込むため
+QWEN_SETUP_ID="maya@$QWEN_MAYA_REV model=$QWEN_MODEL_ID@$QWEN_MODEL_REVISION/$QWEN_QUANT ctx=$QWEN_MAX_MODEL_LEN drafting=$QWEN_DRAFTING name=$QWEN_SERVED_NAME"
 
 is_spark() {
   [ "$(uname -m)" = aarch64 ] \

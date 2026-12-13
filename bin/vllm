@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # glm : 起動引数と環境変数は Public-Bytes/glm-5.3-one-spark の start.sh / serve-one-spark.sh (MIT) に合わせている
-# qwen: vcruz305/Qwen3.8-Flash-Next-EXL3-DGX-Spark-recipe の vllm-plugin/serve.sh (MIT) に合わせている
+# qwen: mw00/project-maya の docs/QWEN4.md と docs/DGX_SPARK.md に合わせている (サービス名は互換のため vllm のまま)
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 cd "$HOME"
@@ -18,8 +18,7 @@ not_ready() {
   exit 0
 }
 
-VLLM_API_KEY=$("$here/bin/_secret" vllm.key)
-export VLLM_API_KEY
+api_key=$("$here/bin/_secret" vllm.key)
 # vllm.env の設定用変数は vLLM 自身の環境変数ではない (渡すと "Unknown vLLM environment variable" の警告になる)
 export -n VLLM_PROFILE VLLM_SETUP_PROFILES VLLM_SERVED_NAME VLLM_MAX_MODEL_LEN VLLM_GPU_UTIL \
   VLLM_MAX_NUM_SEQS VLLM_MAX_BATCHED_TOKENS VLLM_SPEC_CONFIG
@@ -35,22 +34,6 @@ set_defaults() {
     effective+=("$name=${!name}")
   done
 }
-log_settings() {
-  echo "vllm: profile=$VLLM_PROFILE max_model_len=$VLLM_MAX_MODEL_LEN max_num_seqs=$VLLM_MAX_NUM_SEQS" \
-    "max_batched_tokens=${VLLM_MAX_BATCHED_TOKENS:-auto} gpu_util=$VLLM_GPU_UTIL ${*:+$* }${effective[*]}"
-}
-set_defaults VLLM_NO_USAGE_STATS=1 DO_NOT_TRACK=1
-
-common=(
-  --served-model-name "$VLLM_SERVED_NAME"
-  --host 127.0.0.1 --port 8001
-  --quantization exl3
-  --max-model-len "$VLLM_MAX_MODEL_LEN"
-  --gpu-memory-utilization "$VLLM_GPU_UTIL"
-  --max-num-seqs "$VLLM_MAX_NUM_SEQS"
-  --enable-prefix-caching
-)
-[ -z "$VLLM_MAX_BATCHED_TOKENS" ] || common+=(--max-num-batched-tokens "$VLLM_MAX_BATCHED_TOKENS")
 
 case "$VLLM_PROFILE" in
   glm)
@@ -58,8 +41,10 @@ case "$VLLM_PROFILE" in
       not_ready "runtime not prepared for $GLM_IMAGE"
     fi
     [ -f "$GLM_MODEL_DIR/model.safetensors.index.json" ] || not_ready "model missing at $GLM_MODEL_DIR"
+    export VLLM_API_KEY=$api_key
     export PATH="$CUDA_HOME/bin:$HOME/.nix-profile/bin:$GLM_VENV/bin:$PATH"
     defaults=(
+      VLLM_NO_USAGE_STATS=1 DO_NOT_TRACK=1
       GLOO_SOCKET_IFNAME=lo
       VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0
       TORCH_CUDA_ARCH_LIST=12.1a FLASHINFER_CUDA_ARCH_LIST=12.1a CUTE_DSL_ARCH=sm_121a
@@ -70,9 +55,17 @@ case "$VLLM_PROFILE" in
       VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1800
     )
     set_defaults "${defaults[@]}"
-    log_settings
+    echo "vllm: profile=$VLLM_PROFILE max_model_len=$VLLM_MAX_MODEL_LEN max_num_seqs=$VLLM_MAX_NUM_SEQS" \
+      "max_batched_tokens=${VLLM_MAX_BATCHED_TOKENS:-auto} gpu_util=$VLLM_GPU_UTIL ${effective[*]}"
     args=(
-      serve "$GLM_MODEL_DIR" "${common[@]}"
+      serve "$GLM_MODEL_DIR"
+      --served-model-name "$VLLM_SERVED_NAME"
+      --host 127.0.0.1 --port 8001
+      --quantization exl3
+      --max-model-len "$VLLM_MAX_MODEL_LEN"
+      --gpu-memory-utilization "$VLLM_GPU_UTIL"
+      --max-num-seqs "$VLLM_MAX_NUM_SEQS"
+      --enable-prefix-caching
       --tensor-parallel-size 1
       --tool-call-parser glm47 --enable-auto-tool-choice
       --reasoning-parser glm45
@@ -82,39 +75,24 @@ case "$VLLM_PROFILE" in
       --limit-mm-per-prompt '{"image":2,"video":0}' --skip-mm-profiling
       --cudagraph-capture-sizes 1 2 4 8 16 24 32
     )
+    [ -z "$VLLM_MAX_BATCHED_TOKENS" ] || args+=(--max-num-batched-tokens "$VLLM_MAX_BATCHED_TOKENS")
     # 取り出した dist-packages には console script が無いので、CLI の main を直接呼ぶ
     exec "$GLM_VENV/bin/python" -c \
       'import sys; from vllm.entrypoints.cli.main import main; sys.argv[0] = "vllm"; sys.exit(main())' \
       "${args[@]}"
     ;;
   qwen)
-    if [ ! -f "$QWEN_STAMP" ] || [ "$(cat "$QWEN_STAMP")" != "$QWEN_RUNTIME_ID" ]; then
-      not_ready "runtime not prepared ($QWEN_RUNTIME_ID)"
+    if [ ! -f "$QWEN_STAMP" ] || [ "$(cat "$QWEN_STAMP")" != "$QWEN_SETUP_ID" ]; then
+      not_ready "Project Maya not set up for: $QWEN_SETUP_ID"
     fi
-    if [ ! -f "$QWEN_VIEW_DIR/VIEW" ] || [ "$(cat "$QWEN_VIEW_DIR/VIEW")" != "$QWEN_VIEW_ID" ]; then
-      not_ready "model view missing at $QWEN_VIEW_DIR"
-    fi
-    export PATH="$CUDA_HOME/bin:$HOME/.nix-profile/bin:$QWEN_VENV/bin:$PATH"
-    set_defaults PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True VLLM_EXL3_NGRAM_KERNEL=ext
-    log_settings "spec=$VLLM_SPEC_CONFIG"
-    if awk -v u="$VLLM_GPU_UTIL" -v max="$QWEN_RECIPE_MAX_GPU_UTIL" 'BEGIN { exit !(u > max) }'; then
-      echo "vllm[qwen]: WARN: GPU util $VLLM_GPU_UTIL is above $QWEN_RECIPE_MAX_GPU_UTIL, which the recipe never ran stably" >&2
-    fi
-    args=(
-      serve "$QWEN_VIEW_DIR" "${common[@]}"
-      # レシピの計測条件に合わせる (パックに Python コードは含まれない)
-      --trust-remote-code
-      --reasoning-parser qwen3
-      --enable-auto-tool-choice --tool-call-parser qwen3_xml
-      # glm と違い --kv-cache-dtype fp8 を付けないのは、QSA の都合で KV に fp8 を使えないため
-      --mamba-ssm-cache-dtype bfloat16
-    )
-    if [ "$VLLM_SPEC_CONFIG" != none ]; then
-      args+=(--speculative-config "$VLLM_SPEC_CONFIG")
-      if [ "$VLLM_MAX_MODEL_LEN" -gt "$QWEN_MTP_MAX_PROMPT_TOKENS" ]; then
-        echo "vllm[qwen]: note: MTP drafts are all rejected past $QWEN_MTP_MAX_PROMPT_TOKENS prompt tokens; set QWEN_SPEC_CONFIG=none for such workloads" >&2
-      fi
-    fi
-    exec "$QWEN_VENV/bin/vllm" "${args[@]}"
+    [ -x "$QWEN_ENGINE" ] || not_ready "engine missing at $QWEN_ENGINE"
+    # --api-key でなく環境変数で渡すのは、ps でキーが見えないようにするため
+    export MAYA_API_KEY=$api_key
+    export PATH="$CUDA_HOME/bin:$PATH"
+    set_defaults MAYA_WEB_UI=0
+    echo "vllm: profile=qwen engine=Project Maya maya-qwen4moe model=$QWEN_MODEL_ID/$QWEN_QUANT" \
+      "served_name=$QWEN_SERVED_NAME max_context=$QWEN_MAX_MODEL_LEN drafting=$QWEN_DRAFTING" \
+      "engine_log=${QWEN_MAYA_CONFIG%.json}.log ${effective[*]}"
+    exec "$QWEN_MAYA_DIR/maya.sh" --config "$QWEN_MAYA_CONFIG" --plain --host 127.0.0.1 --port 8001
     ;;
 esac
