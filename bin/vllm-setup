@@ -122,10 +122,11 @@ setup_qwen() {
 
   echo "== qwen 2/4 Project Maya source: $QWEN_MAYA_REPO @ $QWEN_MAYA_REV"
   [ -d "$maya/.git" ] || git clone --quiet --filter=blob:none --no-checkout "$QWEN_MAYA_REPO" "$maya"
-  if [ "$(git -C "$maya" rev-parse --verify --quiet HEAD || true)" != "$QWEN_MAYA_REV" ]; then
+  # HEAD だけで判断しないのは、--no-checkout の clone 直後は HEAD が既定ブランチを指したまま作業ツリーが空のため
+  if [ "$(git -C "$maya" rev-parse --verify --quiet HEAD || true)" != "$QWEN_MAYA_REV" ] || [ ! -f "$maya/maya.sh" ]; then
     git -C "$maya" cat-file -e "$QWEN_MAYA_REV^{commit}" 2>/dev/null \
       || git -C "$maya" fetch --quiet --filter=blob:none origin "$QWEN_MAYA_REV"
-    git -C "$maya" checkout --quiet --detach "$QWEN_MAYA_REV"
+    git -C "$maya" checkout --quiet --force --detach "$QWEN_MAYA_REV"
   fi
 
   echo "== qwen 3/4 Project Maya setup: maya-qwen4moe build, tokenizer, config ($QWEN_SETUP_ID)"
