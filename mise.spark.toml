@@ -58,7 +58,6 @@ description = "LLM API (127.0.0.1:8001): the model chosen by env in .miserc.loca
 command = "~/workdir/ai-stack/bin/llm"
 restart = "on-failure"
 
-# 宣言を消すだけにしないのは、mise が宣言の無くなったユニットを残すため (llm の旧名)
 [bootstrap.services.vllm]
 scope = "user"
 state = "absent"

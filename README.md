@@ -1,8 +1,8 @@
 # ai-stack
 
-Linux 上で Open WebUI を中心としたローカル AI 環境を動かすための設定集です。`mise bootstrap` が依存パッケージを導入し、各サービスを systemd の user サービスとして登録します。検索、文書抽出、ターミナル API、毎日のバックアップも同じ構成で管理します。
+ai-stack は、Linux 上で Open WebUI を使うための設定集です。Open WebUI からチャット、ウェブ検索、文書抽出を利用できます。`mise bootstrap` は依存パッケージを導入し、systemd にユーザーサービスと毎日のバックアップ用タイマーを登録します。
 
-LLM は DGX Spark 上で動かします。GLM と Qwen3.8-Flash-Next は vLLM、Qwen4 は Project Maya が提供します。Spark 以外でも Open WebUI などは起動しますが、この構成だけではチャット用のローカルモデルは使えません。Spark の Caddy は Open WebUI と LLM API を LAN の 8443 番ポートへ公開します。ユーザー別 API キーを使う場合は、VLM ホストの LiteLLM が API を認証します。
+チャット用のローカル LLM は DGX Spark で動かします。GLM と Qwen3.8-Flash-Next は vLLM、Qwen4 は Project Maya で実行します。Spark の Caddy は Open WebUI と LLM API を LAN の 8443 番ポートに公開します。ユーザー別 API キーを使う構成では、VLM ホストの LiteLLM がキーを認証します。
 
 ## 構成
 
@@ -17,56 +17,58 @@ LLM は DGX Spark 上で動かします。GLM と Qwen3.8-Flash-Next は vLLM、
 | PostgreSQL | VLM ホストの `127.0.0.1:5432` | LiteLLM の仮想キーと利用記録。同じホストからだけ接続 |
 | Caddy | `https://<ホストのIP>:8443` | Open WebUI と LLM API の LAN 向け入口 |
 
-Open WebUI のバックアップは、systemd timer が毎日 03:30 に作成します。各サービスの起動定義は [`mise.toml`](mise.toml)、接続と起動引数は [`bin/`](bin/) にあります。
+systemd のタイマーは毎日 03:30 に Open WebUI のバックアップを作成します。サービスの起動定義は [`mise.toml`](mise.toml) を起点に確認できます。各サービスの接続設定と起動引数は [`bin/`](bin/) のスクリプトを参照してください。
 
 ## 導入前の確認
 
-- Linux と systemd の user サービス、`git`、`curl` が必要です。
+- Linux と systemd のユーザーサービス、`git`、`curl` が必要です。
 - mise 2026.11.0 以降と Nix 2.24 以降が必要です。Nix では `nix-command` と `flakes` を有効にしてください。
 - リポジトリは `~/workdir/ai-stack` に置きます。`mise.toml` のサービス定義がこのパスを参照します。
-- LLM API を使う場合は DGX Spark（aarch64 / GB10）、CUDA 13、`gcc`、`g++`、`cmake`、Python 3.10 以降と `python3-venv` が必要です。空き容量は、ランタイムを含めて選んだモデルごとに見込んでください。目安は Qwen4 で約 190 GiB、Qwen3.8-Flash-Next で約 85 GiB、GLM で約 120 GiB です。
+- LLM API を使う場合は DGX Spark（aarch64 / GB10）、CUDA 13、`gcc`、`g++`、`cmake`、Python 3.10 以降と `python3-venv` が必要です。ランタイムを含む空き容量の目安は、Qwen4 が約 190 GiB、Qwen3.8-Flash-Next が約 85 GiB、GLM が約 120 GiB です。
 
-Nix の機能は `nix config show experimental-features` で確認できます。無効な場合は、Nix の設定で `experimental-features = nix-command flakes` を指定してください。
+`nix config show experimental-features` で Nix の実験的機能を確認します。必要な機能が無効なら、Nix の設定で `experimental-features = nix-command flakes` を指定してください。
 
 以下の `~/.config/ai-stack` と `~/.local/share/ai-stack` は、XDG の保存先を変更していない場合のパスです。
 
 ## セットアップ
 
-mise をまだ入れていない場合は、先にインストールします。
+mise が未導入の場合は、次のコマンドでインストールします。
 
 ```sh
 curl https://mise.run | sh
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-リポジトリを固定の場所へ clone し、適用内容を確認します。
+リポジトリを `~/workdir/ai-stack` にクローンし、mise の設定を信頼済みにします。
 
 ```sh
 git clone git@github.com:darallium/ai-stack.git "$HOME/workdir/ai-stack"
 cd "$HOME/workdir/ai-stack"
 mise trust
-mise bootstrap --dry-run
 ```
 
-Spark で動かすモデルは、リポジトリ直下の `.miserc.local.toml` の `env` で選びます。`spark` の後にモデル名を 1 つ並べます。モデル名を書かない場合は `qwen4` を使います。
+Spark では、リポジトリ直下の `.miserc.local.toml` の `env` に `spark` を指定します。その後に `qwen4`、`qwen3.8-flash-next`、`glm` のいずれかを追加できます。モデル名を省略すると `qwen4` を使います。
 
 ```toml
 env = ["spark", "qwen4"]
 ```
 
-選べるモデル名は `qwen4`、`qwen3.8-flash-next`、`glm` です。`mise bootstrap` は選んだモデルだけを用意します。
-
-準備ができたらセットアップします。
+LiteLLM を導入する場合は、[ユーザー別 API キー](#ユーザー別-api-キーlitellm)の手順に進んでください。基本構成をセットアップする場合は、ドライランで適用内容を確認してから `mise bootstrap` を実行します。
 
 ```sh
+mise bootstrap --dry-run
 mise bootstrap
 ```
 
-`mise bootstrap` は user サービスとバックアップ timer を登録します。また、ログアウト後もサービスを動かすために linger の有効化を試みます。DGX Spark では、続けて選んだモデルのランタイムとモデルを取得します。取得やビルドには時間がかかります。Project Maya のエンジンをビルドする間は、メモリを空けるために `dev.mise.llm` を停止し、最後に再起動します。中断した場合は同じコマンドを再実行できます。LiteLLM の初回導入は下記の「ユーザー別 API キー」を先に設定します。
+`mise bootstrap` はユーザーサービスとバックアップ用のタイマーを登録します。ログアウト後もサービスを動かせるように、linger の有効化も試みます。Spark では、選択したモデルとそのランタイムを取得します。
 
-Caddy はセットアップ後、全インターフェースの 8443 番ポートで待ち受けます。LAN への公開が不要なら `systemctl --user disable --now dev.mise.caddy` で停止できます。
+モデルの取得やランタイムのビルドには時間がかかります。Project Maya のエンジンをビルドする際は、必要に応じて `dev.mise.llm` を停止してメモリを空けます。セットアップが完了すると、停止した `dev.mise.llm` は再び起動します。処理が中断した場合は、同じコマンドを再実行できます。
+
+Spark の Caddy は、セットアップ後に全インターフェースの 8443 番ポートで待ち受けます。LAN への公開が不要なら `systemctl --user disable --now dev.mise.caddy` で停止できます。
 
 ### 起動を確認する
+
+`mise run status` でサービスの状態を確認します。続く `curl` コマンドは、同じホストの SearXNG に検索を送信します。Open WebUI は同じホストの `http://127.0.0.1:8080` で開きます。
 
 ```sh
 cd "$HOME/workdir/ai-stack"
@@ -74,7 +76,7 @@ mise run status
 curl -fsS 'http://127.0.0.1:8888/search?q=test&format=json'
 ```
 
-Open WebUI は同じホストの `http://127.0.0.1:8080` で開けます。Spark 以外では `mise run status` に LLM API（`dev.mise.llm`）が停止状態と表示されます。Spark では LLM の起動完了まで数分かかるため、`journalctl --user -u dev.mise.llm -f` でログを確認してください。Qwen4 を選んでいる場合、エンジン自体のログは `~/.local/share/ai-stack/maya/maya-qwen4.log` に出ます。API のモデル一覧は次のコマンドで確認できます。
+次のコマンドは、Spark の LLM API からモデル一覧を取得します。Spark ではモデルの起動に数分かかる場合があります。起動中のログは `journalctl --user -u dev.mise.llm -f` で確認できます。Qwen4 のエンジンログは `~/.local/share/ai-stack/maya/maya-qwen4.log` にあります。
 
 ```sh
 KEY=$(cat "$HOME/.config/ai-stack/vllm.key")
@@ -84,7 +86,7 @@ curl -fsS http://127.0.0.1:8001/v1/models \
 
 ## DGX Spark のモデル
 
-Spark では一度に 1 モデルを起動します。どのモデルも `dev.mise.llm` サービスとして `127.0.0.1:8001` で動き、同じ `vllm.key` で認証します。Spark 以外では準備と起動をスキップします。
+この構成では、DGX Spark 専用の `dev.mise.llm` サービスが一度に 1 モデルを実行します。LLM API の待ち受け先は `127.0.0.1:8001` です。各モデルの API は共通の `vllm.key` で認証します。
 
 | `.miserc.local.toml` の名前 | モデル | ランタイム | 主な既定値 |
 | --- | --- | --- | --- |
@@ -92,7 +94,7 @@ Spark では一度に 1 モデルを起動します。どのモデルも `dev.mi
 | `qwen3.8-flash-next` | `doth4580/Lygodactylus-FlashNext-Uncensored-3bpw-HermiHg-MTP` | vLLM 0.29.0、exllamav3、vllm-exl3 | 文脈長 131,072、BF16 KV、MTP で投機的デコード |
 | `glm` | `MikeRoz/GLM-5.3-Flash-Uncensored-2.51bpw-h6-exl3` | one-spark の公開イメージから取り出した vLLM | 文脈長 65,536、FP8 KV、投機的デコードなし |
 
-切り替えるときは、Spark のリポジトリ直下にある `.miserc.local.toml` の `env` を書き換え、`mise run llm:setup` を実行します。例えば Qwen3.8-Flash-Next に戻す設定は次のとおりです。
+モデルを切り替えるには、Spark の `.miserc.local.toml` で `env` のモデル名を変更します。以下は Qwen3.8-Flash-Next を選ぶ例です。設定を保存したら、リポジトリで `mise run llm:setup` を実行します。
 
 ```toml
 env = ["spark", "qwen3.8-flash-next"]
@@ -104,28 +106,36 @@ mise run llm:setup
 journalctl --user -u dev.mise.llm -f
 ```
 
-`mise run llm:setup` は、選んだモデルが未準備なら取得とビルドを行い、サービスを再起動します。モデルの選択は `mise.qwen4.toml` などのファイルにある `LLM_ENGINE` で決まります。このファイルが指定する実行ファイル（`bin/maya-qwen4`、`bin/vllm-qwen3.8-flash-next`、`bin/vllm-glm`）を、`bin/llm` が起動します。複数のモデルをまとめて用意する場合は、`LLM_SETUP_ENGINES="maya-qwen4 vllm-glm" mise run llm:setup` のように実行ファイル名を並べます。使わないモデルのファイルとランタイムは自動では削除しません。
+`mise run llm:setup` は、選択したモデルに必要なファイルを取得します。必要に応じてランタイムもビルドします。準備後は、停止中のサービスを起動します。稼働中のモデルや設定が変わった場合はサービスを再起動します。切り替え後も各モデルのファイルとランタイムはディスクに残ります。
 
-GLM と Qwen を切り替えると `/v1/models` の公開名が変わるため、Open WebUI のチャット画面でもモデルを選び直してください。`qwen4` と `qwen3.8-flash-next` は同じ公開名 `Qwen3.8-Flash-Next-Uncensored-EXL3-3bpw` を使います。Qwen4 も、LiteLLM の `SPARK_VLLM_MODEL` を書き換えずに同じモデルとして扱われます。
+GLM と Qwen を切り替えると、`/v1/models` の公開名が変わります。Open WebUI のチャット画面でもモデルを選び直してください。`qwen4` と `qwen3.8-flash-next` の公開名は共通で、`Qwen3.8-Flash-Next-Uncensored-EXL3-3bpw` です。
 
-モデルごとの文脈長やメモリ割り当ては `~/.config/ai-stack/llm.env` に指定します。名前の頭はモデルごとに異なり、`qwen4` は `QWEN4_`、`qwen3.8-flash-next` は `QWEN_`、`glm` は `GLM_` です。例えば `QWEN4_MAX_MODEL_LEN`、`QWEN_GPU_UTIL`、`GLM_MAX_MODEL_LEN` のように指定します。全項目と既定値は各実行ファイルの冒頭を参照してください。以前の `vllm.env` も読み込みます。後から読む `llm.env` の値が優先されます。`VLLM_PROFILE` や `VLLM_MAX_MODEL_LEN` などの共通名は読みません。
+### モデルの詳細設定
 
-Qwen4 の設定は、Project Maya がセットアップ時に `~/.local/share/ai-stack/maya/maya-qwen4.json` へ書き込みます。`QWEN4_QUANT`、`QWEN4_MAX_MODEL_LEN`、`QWEN4_MAX_NUM_SEQS`、`QWEN4_DRAFTING`、`QWEN4_SERVED_NAME` を変えたら `mise run llm:setup` を実行してください。
+文脈長やメモリ割り当ては `~/.config/ai-stack/llm.env` で設定します。表の接頭辞で始まる変数を指定してください。同じ変数が `vllm.env` にもあれば、`llm.env` の値が優先されます。
 
-- `QWEN4_MAX_NUM_SEQS`（1〜8）は同時に処理するリクエスト数で、既定は BF16 で 2、その他の量子化で 4 です。リクエストごとに全文脈長ぶんの KV を確保するため、1,048,576 トークン 1 本で状態に約 11 GiB を使います。
-- Project Maya は 2 件以上を同時に処理するとき MTP を使いません。このため `QWEN4_DRAFTING` は 1 件ずつ処理する場合だけ選べます。選択肢は `mtp`（常に使う）、`measure`（初回起動時に速くなるかを測って決める）、`off`（使わない）です。
-- 1 件だけを速く返したい場合は、`QWEN4_MAX_NUM_SEQS=1` で MTP を使う構成にできます。この場合 `QWEN4_DRAFTING` の既定は `mtp` です。
-- `QWEN4_QUANT` の既定は、SC117 が配布する中で最も精度の高い `UD-Q8_K_XL`（約 62 GB）です。ルーティングされるエキスパート、埋め込み、出力層、n-gram 表が Q8_0、それ以外が BF16 です。BF16 と比べた出力分布の差は、英語・日本語・コードで KLD 0.014、最有力トークンの一致率 95.8% でした。容量やメモリが足りない場合は `UD-Q5_K_XL` などを指定できます。
-- 量子化していない重みを使う場合は `QWEN4_QUANT=BF16` を指定します。SC117 は BF16 を配布していません。代わりに、同じ abliteration を厳密な rank-2 の LoRA（`Qwen4-35B-A3B-abliterated-P3-LoRA-r2-F16.gguf`）として公開しています。セットアップでは unsloth の BF16（約 113 GB）を取得し、sha256 を確かめます。そのうえで、LoRA を対象の 78 テンソルに足し込みます。合成した 3 ファイルは `~/models/Qwen4-35B-A3B-abliterated-UD-GGUF/BF16/` に置かれます。取得元の `~/models/Qwen4-35B-A3B-GGUF` は、合成し直す場合のために残します。
-- BF16 は重みだけで約 72 GB、n-gram 表が約 41 GB あり、既定は 2 並列です。2 並列なら全エキスパートが統合メモリに収まります。4 並列にすると約 3 割を SSD から読むことになり、プロンプトの読み込みが Q8 の 1/30 程度まで落ちます。
+| モデル | 設定変数の接頭辞 | 例 | 既定値の定義 |
+| --- | --- | --- | --- |
+| `qwen4` | `QWEN4_` | `QWEN4_MAX_MODEL_LEN` | [`bin/maya-qwen4`](bin/maya-qwen4) |
+| `qwen3.8-flash-next` | `QWEN_` | `QWEN_GPU_UTIL` | [`bin/vllm-qwen3.8-flash-next`](bin/vllm-qwen3.8-flash-next) |
+| `glm` | `GLM_` | `GLM_MAX_MODEL_LEN` | [`bin/vllm-glm`](bin/vllm-glm) |
 
-Project Maya は `/v1/chat/completions`、`/v1/responses`、`/v1/messages`、`/v1/models` を提供し、`/v1/completions` と `/v1/embeddings` には 404 を返します。
+複数のモデルを準備するには、`LLM_SETUP_ENGINES="maya-qwen4 vllm-glm" mise run llm:setup` のように実行ファイル名を並べます。起動するモデルは `.miserc.local.toml` の `env` で選びます。`mise.qwen4.toml` などのモデル別設定が `LLM_ENGINE` を定義します。`bin/llm` は、その値に対応する実行ファイルを起動します。
+
+### Qwen4 の設定
+
+Project Maya はセットアップ時に `~/.local/share/ai-stack/maya/maya-qwen4.json` へ設定を書き込みます。`QWEN4_QUANT`、`QWEN4_MAX_MODEL_LEN`、`QWEN4_MAX_NUM_SEQS`、`QWEN4_DRAFTING`、`QWEN4_SERVED_NAME` を変更した場合は、`mise run llm:setup` を再実行してください。
+
+- `QWEN4_MAX_NUM_SEQS` は同時に処理するリクエスト数です。指定範囲は 1〜8 です。既定値は BF16 で 2、その他の量子化で 4 です。Project Maya はリクエストごとに全文脈長ぶんの KV キャッシュを確保します。文脈長 1,048,576 では 1 リクエストにつき約 11 GiB を使います。
+- `QWEN4_DRAFTING` は MTP による投機的デコードを設定します。`QWEN4_MAX_NUM_SEQS=1` のときは `mtp`（既定）、`measure`（初回起動時に速度を測って決定）、`off`（無効）から選べます。並列数が 2 以上のときは `off` を使います。
+- `QWEN4_QUANT` はモデルの量子化形式です。既定の `UD-Q8_K_XL` は約 62 GB です。容量やメモリに合わせて `UD-Q5_K_XL` なども指定できます。
+- `QWEN4_QUANT=BF16` を指定すると、セットアップが BF16 のベースモデル（約 113 GB）と LoRA を取得します。合成したモデルは `~/models/Qwen4-35B-A3B-abliterated-UD-GGUF/BF16/` に保存します。ベースモデルは `~/models/Qwen4-35B-A3B-GGUF` に残ります。並列数を増やすと統合メモリを多く使います。メモリに収まらない重みを SSD から読む場合は、プロンプトの処理が遅くなることがあります。
+
+Project Maya が提供する API は `/v1/chat/completions`、`/v1/responses`、`/v1/messages`、`/v1/models` です。`/v1/completions` と `/v1/embeddings` は 404 を返します。
 
 ### `dev.mise.vllm` からの移行
 
-このサービスは以前 `dev.mise.vllm` という名前で、`vllm.env` の `VLLM_PROFILE` でモデルを選んでいました。更新後に Spark で `git pull` し、`.miserc.local.toml` にモデルを書いてから `mise run llm:setup` を実行してください。旧ユニットを停止・削除し、`dev.mise.llm` を登録して起動します。旧ユニットが動いている間、`dev.mise.llm` は起動しません。
-
-接続に使う名前は互換のため変えていません。対象は Caddy の `/internal-vllm/v1/*`、`vllm.key`、VLM ホストの `spark-vllm.key`、`litellm.env` の `SPARK_VLLM_*`、LiteLLM の `hosted_vllm/` です。
+`dev.mise.vllm` が登録されている Spark は、`mise run llm:setup` で `dev.mise.llm` に移行できます。実行前に `.miserc.local.toml` の `env` でモデルを選んでください。コマンドは `dev.mise.vllm` を停止・削除した後、`dev.mise.llm` を登録して起動します。
 
 ## Open WebUI の接続設定
 
@@ -133,23 +143,29 @@ Project Maya は `/v1/chat/completions`、`/v1/responses`、`/v1/messages`、`/v
 
 | 管理画面の項目 | 値 |
 | --- | --- |
-| 接続 → OpenAI API | LiteLLM 切り替え前は `http://127.0.0.1:8001/v1` と `vllm.key`。切り替え後は Spark の Caddy が提供する `http://127.0.0.1:4002/v1` と `open-webui.key`。公開モデル名は LiteLLM のエイリアス（`glm` または `qwen`） |
+| 接続 → OpenAI API | LLM API に直接接続する場合は `http://127.0.0.1:8001/v1` と `vllm.key`。LiteLLM を使う場合は `http://127.0.0.1:4002/v1` と `open-webui.key`。LiteLLM のモデル名は `glm` または `qwen` |
 | 接続 → Ollama API | 無効 |
 | ウェブ検索 → SearXNG クエリ URL | `http://127.0.0.1:8888/search?q=<query>` |
 | ドキュメント → コンテンツ抽出エンジン | Docling（サーバー URL は `http://127.0.0.1:5001`） |
 | ドキュメント → Docling のパラメータと RAG 設定 | [`bin/open-webui`](bin/open-webui) の `DOCLING_PARAMS`、`RAG_*`、`CHUNK_*` と同じ値 |
 
-Docling Serve は DGX Spark では CUDA 13 版 PyTorch と `DOCLING_DEVICE=cuda` を使います。GPU のないホストでは CPU 版を使います。変更を適用するには Spark で `systemctl --user restart dev.mise.docling` を実行し、文書を取り込む間に `nvidia-smi` と `journalctl --user -u dev.mise.docling -f` で利用状況とエラーを確認してください。PDF の解析など GPU に移らない処理もあるため、CPU 使用率がゼロにはなりません。LLM API とメモリを共有して CUDA メモリ不足になる場合は、Docling のサービス環境に `DOCLING_DEVICE=cpu` を指定して再起動できます。
+Docling Serve は Spark で CUDA 13 版の PyTorch と `DOCLING_DEVICE=cuda` を使います。GPU のないホストでは CPU 版を使います。PDF の解析など、Spark でも一部の処理は CPU で動きます。
+
+設定を反映するには、Spark で `systemctl --user restart dev.mise.docling` を実行します。文書を取り込む間に `nvidia-smi` で GPU の利用状況を確認し、`journalctl --user -u dev.mise.docling -f` でエラーを確認します。LLM API とメモリを共有して CUDA メモリが不足する場合は、Docling のサービス環境に `DOCLING_DEVICE=cpu` を指定して再起動してください。
 
 Terminal API ブリッジは `mise bootstrap` では自動起動しません。利用する場合は、[導入・検証手順](docs/IMPLEMENTATION/terminal-api-operations.md)に従って読取専用照合サービスと VM 基盤を別途用意してください。既存の `dev.mise.open-terminal` が動いている場合は停止してください。
 
 ## LAN 公開と認証
 
-Caddy は `https://<Spark の IP>:8443/` で Open WebUI を公開します。許可した LLM API 経路は、同じホストの `/llm-api/v1/` 配下に公開します。Spark に Open WebUI のサービスキーを配置すると、Caddy は LLM API を VLM ホストの LiteLLM へ転送します。また、Spark に `gateway.env` を配置すると、Caddy は `/internal-vllm/v1/*` を指定した VLM ホストからの接続に限って LLM API へ転送します。その他の API 経路、SearXNG、Docling、Open Terminal、LiteLLM の管理画面は公開しません。
+Spark の Caddy は Open WebUI を `https://<Spark の IP>:8443/` で公開します。同じポートの `/llm-api/v1/` には、許可した LLM API の経路を公開します。Spark に `open-webui.key` を置くと、Caddy はこの経路を VLM ホストの LiteLLM に転送します。
 
-Spark では `mise -E spark bootstrap` が UFW を導入・有効化し、受信は既定で拒否して SSH の 22/tcp と Caddy の 8443/tcp を許可します。SSH が別ポートの場合は、実行前に `mise.spark.toml` の `spark-ssh` ルールを変更してください。適用内容は `mise -E spark bootstrap firewall apply --dry-run` で確認できます。既存の UFW ルールは保持されます。
+Spark の `gateway.env` は、LiteLLM から LLM API に接続するための設定です。Caddy は `/internal-vllm/v1/*` への接続を、`gateway.env` に指定した VLM ホストだけに許可します。その他の API 経路、SearXNG、Docling、Open Terminal、LiteLLM の管理画面は非公開です。
 
-OpenAI 互換クライアントには `https://<Spark の IP>:8443/llm-api/v1` を API のベース URL として設定します。Caddy 自体には追加の認証がありません。切り替え前は LLM API の Bearer キー（`vllm.key`）、切り替え後は LiteLLM のユーザー別仮想キーが必要です。Open WebUI には管理者パスワードを設定し、不要ならサインアップを無効にしてください。シークレットは `~/.config/ai-stack/` に権限 0600 で保存します。
+Spark では `mise -E spark bootstrap` が UFW を導入して有効化します。受信は既定で拒否し、SSH の 22/tcp と Caddy の 8443/tcp を許可します。SSH が別ポートの場合は、実行前に `mise.spark.toml` の `spark-ssh` ルールを変更してください。`mise -E spark bootstrap firewall apply --dry-run` で適用内容を確認できます。登録済みの UFW ルールは保持されます。
+
+OpenAI 互換クライアントには `https://<Spark の IP>:8443/llm-api/v1` をベース URL として設定します。API の認証は転送先が行います。LLM API に直接転送する場合は `vllm.key`、LiteLLM に転送する場合はユーザー別仮想キーを Bearer キーに指定します。
+
+Open WebUI には管理者パスワードを設定してください。利用者の自己登録が不要なら、サインアップを無効にします。シークレットは `~/.config/ai-stack/` に権限 0600 で保存します。
 
 ### TLS 証明書
 
@@ -162,21 +178,23 @@ HTTPS の接続先ごとに、信頼する証明書が異なります。Spark �
 | Spark の Caddy → VLM ホストの Caddy（`:4001`） | VLM ホストの `~/.config/ai-stack/postgres-server.crt` を Spark の同じパスにコピーしたもの |
 | VLM ホストの LiteLLM → 同じホストの PostgreSQL | VLM ホストの `~/.config/ai-stack/postgres-server.crt` |
 
-ブラウザや Claude Code など、Spark の HTTPS 入口を使う LAN クライアントには、Spark のルート証明書をコピーして信頼ストアに登録します。`curl` では `--cacert <コピーした Spark の root.crt>` を指定して検証できます。VLM ホストの Caddy は Spark と異なり、Caddy の内部 CA を使いません。VLM ホストの `~/.local/share/caddy/pki/authorities/local/root.crt` を Spark にコピーしても、`:4001` の検証には使われません。
+Spark の HTTPS に接続するブラウザや Claude Code には、Spark のルート証明書をコピーして信頼ストアに登録します。`curl` では `--cacert <コピーした Spark の root.crt>` を指定すると証明書を検証できます。VLM ホストの Caddy（`:4001`）の検証には、上の表にある `postgres-server.crt` を指定します。
 
-証明書を更新した場合は、接続元に置いたコピーも更新してください。VLM ホストの `postgres-server.crt` が変わった場合は、Spark のコピーを更新して Spark の Caddy を再起動します。Spark の内部 CA が変わった場合は、VLM ホストと LAN クライアントに置いたルート証明書を更新します。
+証明書を更新したら、接続元のコピーも更新します。VLM ホストの `postgres-server.crt` を更新した場合は、Spark のコピーを差し替えて Caddy を再起動してください。Spark の内部 CA を更新した場合は、VLM ホストと LAN クライアントのルート証明書を差し替えます。
 
 ## ユーザー別 API キー（LiteLLM）
 
-LiteLLM と PostgreSQL は **両方とも VLM ホスト**で動かします。Spark に DB の URL・パスワード・LiteLLM の管理キーを置きません。Spark には、LLM API の既存キー（`vllm.key`）に加えて、Open WebUI 専用の仮想キー、VLM Gateway の公開証明書と接続先 IP を置きます。VLM ホストの 4001/tcp は Spark からの接続のみ許可し、PostgreSQL の 5432/tcp は LAN に公開しません。
+LiteLLM と PostgreSQL は VLM ホストで動かします。DB の URL、パスワード、LiteLLM の管理キーは VLM ホストに保存します。Spark には LLM API のキー（`vllm.key`）、Open WebUI 専用の仮想キー、VLM Gateway の公開証明書と接続先 IP を置きます。VLM ホストは 4001/tcp を Spark にだけ公開し、PostgreSQL の 5432/tcp はローカル接続に限定します。
 
-1. VLM ホストで `mise -E vlm bootstrap --prompt-vars` を実行し、そのホストの Gateway 用 LAN IP を入力します。保存済みの回答を変更するときは `mise -E vlm vars ai_stack_vlm_gateway_ip=<新しいIP>` を実行します。PostgreSQL は同じホストからだけ接続できます。
+1. VLM ホストで `mise -E vlm bootstrap --prompt-vars` を実行します。入力する値は VLM ホストの Gateway 用 LAN IP です。保存済みの IP を変えるには、`mise -E vlm vars ai_stack_vlm_gateway_ip=<新しいIP>` を実行します。
 
-2. Spark で `mise -E spark bootstrap --prompt-vars` を実行し、VLM ホストの Gateway 用 LAN IP を入力します。両ホストで同じ IP を指定してください。
+2. Spark で `mise -E spark bootstrap --prompt-vars` を実行します。Gateway 用 LAN IP は、手順 1 と同じ値を指定してください。
 
-   Spark の `~/.config/ai-stack/vllm.key` を VLM ホストの `~/.config/ai-stack/spark-vllm.key` にコピーします。Spark の `~/.local/share/caddy/pki/authorities/local/root.crt` も、VLM ホストの `~/.config/ai-stack/spark-caddy-ca.crt` に安全な経路でコピーします。これは LiteLLM が Spark の HTTPS 証明書を検証するために必要です。Spark の Caddy を再起動して `/internal-vllm/v1/*` を有効にします。Spark の LAN アドレスで `https://<Spark の IP>:8443/internal-vllm/v1/models` が VLM ホストからだけ使えることを確認します。
+   Spark の `~/.config/ai-stack/vllm.key` を VLM ホストの `~/.config/ai-stack/spark-vllm.key` にコピーします。LiteLLM が Spark の HTTPS 証明書を検証できるように、Spark の `~/.local/share/caddy/pki/authorities/local/root.crt` も安全な経路で VLM ホストの `~/.config/ai-stack/spark-caddy-ca.crt` にコピーします。
 
-3. VLM ホストで `mise -E vlm run litellm:configure` を実行し、Spark の HTTPS 接続先、起動中のモデルの公開名、公開エイリアス（`glm` または `qwen`）を入力します。接続先は `https://<Spark の IP>:8443/internal-vllm` を指定します。設定は `~/.config/ai-stack/litellm.env` に保存されます。
+   Spark の Caddy を再起動して `/internal-vllm/v1/*` を有効にします。`https://<Spark の IP>:8443/internal-vllm/v1/models` が VLM ホストからだけ使えることを確認してください。
+
+3. VLM ホストで `mise -E vlm run litellm:configure` を実行します。接続先には `https://<Spark の IP>:8443/internal-vllm` を指定します。起動中のモデルの公開名と、LiteLLM で使うエイリアス（`glm` または `qwen`）も入力します。設定先は `~/.config/ai-stack/litellm.env` です。以下は GLM を使う場合の設定例です。
 
    ```dotenv
    SPARK_VLLM_API_BASE=https://<Spark の IP>:8443/internal-vllm
@@ -184,11 +202,15 @@ LiteLLM と PostgreSQL は **両方とも VLM ホスト**で動かします。Sp
    LITELLM_MODEL_ALIAS=glm
    ```
 
-   `chmod 600 ~/.config/ai-stack/litellm.env ~/.config/ai-stack/spark-vllm.key` の後、VLM ホストで `mise -E vlm run litellm:setup` を実行します。LiteLLM は `https://<VLM_LAN_IP>:4001/v1` で利用できます。管理画面を別の端末から開く場合は `ssh -L 4000:127.0.0.1:4000 <VLM_SSH_HOST>` を実行し、その端末のブラウザで `http://127.0.0.1:4000/ui` を開きます。
+   VLM ホストで `chmod 600 ~/.config/ai-stack/litellm.env ~/.config/ai-stack/spark-vllm.key` を実行します。続けて `mise -E vlm run litellm:setup` を実行すると、LiteLLM を `https://<VLM_LAN_IP>:4001/v1` で利用できます。管理画面を別の端末で使うには、`ssh -L 4000:127.0.0.1:4000 <VLM_SSH_HOST>` を実行し、その端末で `http://127.0.0.1:4000/ui` を開きます。
 
-4. VLM ホストの `~/.config/ai-stack/open-webui.key` と `~/.config/ai-stack/postgres-server.crt` を Spark の同じ設定ディレクトリへコピーします。Spark の Caddy は、この `.crt` で VLM ホストの Caddy（`:4001`）を検証します。Spark で `systemctl --user restart dev.mise.caddy dev.mise.open-webui` を実行します。この時点で Spark の公開 `/llm-api/v1/*` は LiteLLM に切り替わり、Open WebUI も LiteLLM を使います。Gateway が止まっても LLM API へ自動迂回しません。戻す場合は Spark の `open-webui.key` を別名に移して両サービスを再起動し、Open WebUI に保存済みの接続設定も旧 URL とキーへ戻します。
+4. VLM ホストの `~/.config/ai-stack/open-webui.key` と `~/.config/ai-stack/postgres-server.crt` を、Spark の同じディレクトリにコピーします。Spark の Caddy はこの証明書で VLM ホストの Caddy（`:4001`）を検証します。Spark で `systemctl --user restart dev.mise.caddy dev.mise.open-webui` を実行してください。再起動後は、Spark の公開経路 `/llm-api/v1/*` と Open WebUI が LiteLLM に接続します。
 
-VLM ホストの LiteLLM 管理画面から利用者ごとの仮想キーを作成します。管理キーは `sk-` に同ホストの `~/.config/ai-stack/litellm-master.key` の値を続けたものです。利用者のキーには `glm` と `qwen` を許可します。OpenAI 互換の LAN クライアントには、Spark の公開ベース URL `https://<Spark の IP>:8443/llm-api/v1` と各自の仮想キーを設定します。
+LiteLLM を使う構成では、Gateway が停止するとリクエストも失敗します。LLM API に直接接続する構成に戻すには、Spark の `open-webui.key` を別名に移して Caddy と Open WebUI を再起動します。管理画面に接続設定を保存している場合は、接続先を `http://127.0.0.1:8001/v1`、キーを `vllm.key` に戻してください。
+
+### 利用者の仮想キー
+
+VLM ホストの LiteLLM 管理画面で、利用者ごとの仮想キーを作成します。管理キーは `sk-` に VLM ホストの `~/.config/ai-stack/litellm-master.key` の値を続けたものです。仮想キーには `glm` と `qwen` の利用を許可します。OpenAI 互換の LAN クライアントには `https://<Spark の IP>:8443/llm-api/v1` と利用者本人の仮想キーを設定してください。
 
 Claude Code は Anthropic Messages API を使用します。LiteLLM に接続する場合は、`/v1` を含まない公開ベース URL、仮想キー、起動中のモデル名を設定します。例えば、`glm` を使う場合は次のように指定します。
 
@@ -199,11 +221,13 @@ export ANTHROPIC_MODEL="glm"
 claude
 ```
 
-Open WebUI は共通の専用キーを使うため、WebUI の利用者別利用量は仮想キー集計では分離されません。管理画面に保存済みの Open WebUI 接続設定がある場合は、接続先を `http://127.0.0.1:4002/v1`、キーを `open-webui.key` の値、モデルを起動中の `glm` または `qwen` に変更してください。
+Open WebUI は利用者全員で `open-webui.key` を共有します。LiteLLM の集計では、Open WebUI からの利用はこのキーにまとまります。管理画面に接続設定を保存している場合は、接続先を `http://127.0.0.1:4002/v1`、キーを `open-webui.key` の値に更新してください。モデルには、Spark で稼働中のモデルに対応する `glm` または `qwen` を指定します。
 
-Spark で GLM と Qwen を切り替えたときは、VLM ホストの `litellm.env` にある `SPARK_VLLM_MODEL` と `LITELLM_MODEL_ALIAS` も更新します。その後、VLM ホストで `systemctl --user restart dev.mise.litellm` を実行します。`qwen4` と `qwen3.8-flash-next` の切り替えは公開名が同じなので、LiteLLM の変更は要りません。
+Spark で GLM と Qwen を切り替えた場合は、VLM ホストの `litellm.env` で `SPARK_VLLM_MODEL` と `LITELLM_MODEL_ALIAS` を更新します。続けて VLM ホストで `systemctl --user restart dev.mise.litellm` を実行します。`qwen4` と `qwen3.8-flash-next` は同じ公開名を使うため、LiteLLM の設定を共用できます。
 
-推論の深さはリクエスト単位で選択します。Qwen は `reasoning_effort` の `low`、`medium`、`xhigh`、または `chat_template_kwargs.enable_thinking=false` を使用します。この値は Qwen3.8-Flash-Next と Qwen4 のどちらでも使えます。Qwen4（Project Maya）は `medium` を `high`、`xhigh` を最大の `max` として扱い、指定がなければ `high` を使います。GLM は `chat_template_kwargs.reasoning_effort` の `low`、`high`、`max` を使用します。Open WebUI のモデルごとに Advanced Params または Model controls で設定します。
+### 推論の深さ
+
+推論の深さはリクエスト単位で指定します。Open WebUI では、モデルごとに Advanced Params または Model controls で設定します。Qwen3.8-Flash-Next と Qwen4 には同じパラメータを送信できます。Qwen4（Project Maya）は `medium` を `high`、`xhigh` を `max` として扱い、省略時は `high` を使います。
 
 | Open WebUI のモデル別選択肢 | 送信するパラメータと値 |
 | --- | --- |
@@ -211,9 +235,15 @@ Spark で GLM と Qwen を切り替えたときは、VLM ホストの `litellm.e
 | `qwen`: Low / Medium / Max | `reasoning_effort` = `low` / `medium` / `xhigh` |
 | `glm`: Low / High / Max | `chat_template_kwargs` = `{"reasoning_effort":"low"}` / `{"reasoning_effort":"high"}` / `{"reasoning_effort":"max"}` |
 
-VLM ホストの PostgreSQL は毎日 03:45 にカスタム形式のダンプを保存し、最新 14 世代を残します。手動実行は `mise -E vlm run postgres:backup`、復元は LiteLLM を停止してから `pg_restore -h ~/.local/share/ai-stack/postgres -d litellm --clean --if-exists /path/to/backup.dump` です。DB・ロールと **VLM ホスト**の `litellm-salt.key` を対応させてください。
+### PostgreSQL のバックアップ
+
+VLM ホストの PostgreSQL は、毎日 03:45 にカスタム形式のダンプを保存します。保持するのは最新 14 世代です。手動バックアップには `mise -E vlm run postgres:backup` を使います。
+
+復元するには、LiteLLM を停止してから `pg_restore -h ~/.local/share/ai-stack/postgres -d litellm --clean --if-exists /path/to/backup.dump` を実行します。復元する DB とロールには、対応する VLM ホストの `litellm-salt.key` を使用してください。
 
 ## 日常の運用とバックアップ
+
+サービスの状態、Open WebUI のログ、バックアップの予定は以下のコマンドで確認できます。Open WebUI の再起動と手動バックアップも同じホストで実行します。
 
 ```sh
 mise run status
@@ -223,14 +253,16 @@ mise run backup
 systemctl --user list-timers dev.mise.backup-open-webui-daily.timer
 ```
 
-バックアップは `~/.local/share/ai-stack/backups/<日時>/` に作成し、最新 14 世代を残します。`webui.db` は SQLite の backup API で複製します。`files.tar.gz` には uploads と vector_db を格納しますが、稼働中のファイルのコピーは一貫したスナップショットではありません。復元するときは Open WebUI を停止し、選んだ世代の `webui.db` を `~/.open-webui/` に戻してから `files.tar.gz` を同じディレクトリに展開します。
+Open WebUI のバックアップ先は `~/.local/share/ai-stack/backups/<日時>/` です。バックアップは最新 14 世代を保持します。`webui.db` の複製には SQLite の backup API を使います。`files.tar.gz` には uploads と vector_db を格納します。サービスの稼働中に作成したファイルのコピーは、同一時点の状態を保証しません。
+
+復元時は先に Open WebUI を停止します。選んだ世代の `webui.db` を `~/.open-webui/` に戻します。続けて `files.tar.gz` を同じディレクトリに展開してください。
 
 サービスの登録を取り消す場合は、先に `mise bootstrap unapply --dry-run` で対象を確認してください。
 
 ## 困ったとき
 
 - `experimental Nix feature 'nix-command' is disabled` が出た場合は、Nix の設定で `nix-command` と `flakes` を有効にします。
-- `nixpkgs` の registry が見つからない場合は、`nix registry add nixpkgs github:NixOS/nixpkgs/7687e73ff4391c39d61e37f5628756e47bfb0cdf` で、この構成で使用していたリビジョンをユーザー registry に登録できます。
+- `nixpkgs` の registry が見つからない場合は、`nix registry add nixpkgs github:NixOS/nixpkgs/7687e73ff4391c39d61e37f5628756e47bfb0cdf` で、指定したリビジョンをユーザー registry に登録できます。
 - Spark でモデルが見えない場合は、`journalctl --user -u dev.mise.llm -f` と `mise run llm:setup` の結果を確認します。Spark 以外では LLM API は起動しません。
-- Qwen のエンジンのビルドが止まった場合は `~/.local/share/ai-stack/maya/build-engine.log`、起動後の不具合は `~/.local/share/ai-stack/maya/maya-qwen4.log` を確認します。メモリ不足で起動できない場合は、`QWEN4_MAX_NUM_SEQS` か `QWEN4_MAX_MODEL_LEN` を下げて `mise run llm:setup` を実行します。
+- Qwen4 のエンジンのビルドが止まった場合は `~/.local/share/ai-stack/maya/build-engine.log`、起動後の不具合は `~/.local/share/ai-stack/maya/maya-qwen4.log` を確認します。メモリ不足で起動できない場合は、`QWEN4_MAX_NUM_SEQS` か `QWEN4_MAX_MODEL_LEN` を下げて `mise run llm:setup` を実行します。
 - Open WebUI の接続先が意図と異なる場合は、管理画面の保存済み設定を確認します。

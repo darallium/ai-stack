@@ -8,7 +8,6 @@ engine="vllm-qwen3.8-flash-next"
 # shellcheck source=bin/_llm_env
 . "$here/bin/_llm_env"
 
-# QWEN38_ のような名前にしないのは、Qwen4 へ移る前の vllm.env の設定をそのまま効かせるため
 QWEN_RUNTIME_DIR="${QWEN_RUNTIME_DIR:-$data_dir/vllm-qwen-runtime}"
 QWEN_VENV="$QWEN_RUNTIME_DIR/venv"
 QWEN_SRC="$QWEN_RUNTIME_DIR/src"
@@ -21,12 +20,12 @@ QWEN_MODEL_ID="${QWEN_MODEL_ID:-doth4580/Lygodactylus-FlashNext-Uncensored-3bpw-
 QWEN_MODEL_REVISION="${QWEN_MODEL_REVISION:-efdfd76a78b46d95c3af36691e5bbdbbf87e0898}"
 QWEN_MODEL_DIR="${QWEN_MODEL_DIR:-$HOME/models/$(basename "$QWEN_MODEL_ID")}"
 QWEN_VIEW_DIR="$QWEN_MODEL_DIR.vllm"
-# 末尾の view2 を省かないのは、_qwen_pack_view.py を変えたときに版を上げて既存のビューを作り直させるため
+# ビューの生成方法を変えた場合は view の版を上げて再生成する。
 QWEN_VIEW_ID="$QWEN_MODEL_REVISION vllm-exl3@$QWEN_PLUGIN_REV view2"
 QWEN_RECIPE_MAX_GPU_UTIL=0.85
+# プロンプトがこの上限を超えると MTP の下書きがすべて棄却される。
 QWEN_MTP_MAX_PROMPT_TOKENS=163840
 QWEN_SERVED_NAME="${QWEN_SERVED_NAME:-Qwen3.8-Flash-Next-Uncensored-EXL3-3bpw}"
-# 文脈長だけレシピの構成どおりにしないのは、QWEN_MTP_MAX_PROMPT_TOKENS を超えると MTP の受理率が 0 になるため
 QWEN_MAX_MODEL_LEN="${QWEN_MAX_MODEL_LEN:-131072}"
 QWEN_GPU_UTIL="${QWEN_GPU_UTIL:-0.80}"
 QWEN_MAX_NUM_SEQS="${QWEN_MAX_NUM_SEQS:-4}"
@@ -127,7 +126,7 @@ run() {
   fi
   VLLM_API_KEY=$("$here/bin/_secret" vllm.key)
   export VLLM_API_KEY
-  # 旧 vllm.env の設定用変数を渡さないのは、vLLM 自身の変数ではなく "Unknown vLLM environment variable" の警告になるため
+  # ai-stack の設定変数は vLLM の環境変数から除外する。
   export -n VLLM_PROFILE VLLM_SETUP_PROFILES VLLM_SERVED_NAME VLLM_MAX_MODEL_LEN VLLM_GPU_UTIL \
     VLLM_MAX_NUM_SEQS VLLM_MAX_BATCHED_TOKENS VLLM_SPEC_CONFIG
   export LD_LIBRARY_PATH="$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -137,7 +136,7 @@ run() {
   echo "$engine: served_name=$QWEN_SERVED_NAME max_model_len=$QWEN_MAX_MODEL_LEN max_num_seqs=$QWEN_MAX_NUM_SEQS" \
     "max_batched_tokens=${QWEN_MAX_BATCHED_TOKENS:-auto} gpu_util=$QWEN_GPU_UTIL spec=$QWEN_SPEC_CONFIG ${effective[*]}"
   if awk -v u="$QWEN_GPU_UTIL" -v max="$QWEN_RECIPE_MAX_GPU_UTIL" 'BEGIN { exit !(u > max) }'; then
-    echo "$engine: WARN: GPU util $QWEN_GPU_UTIL is above $QWEN_RECIPE_MAX_GPU_UTIL, which the recipe never ran stably" >&2
+    echo "$engine: WARN: QWEN_GPU_UTIL=$QWEN_GPU_UTIL exceeds $QWEN_RECIPE_MAX_GPU_UTIL and may be unstable" >&2
   fi
   args=(
     serve "$QWEN_VIEW_DIR"
@@ -151,11 +150,11 @@ run() {
   )
   [ -z "$QWEN_MAX_BATCHED_TOKENS" ] || args+=(--max-num-batched-tokens "$QWEN_MAX_BATCHED_TOKENS")
   args+=(
-    # --trust-remote-code を外さないのは、レシピの計測条件に合わせるため (パックに Python コードは含まれない)
+    # このモデルパックには Python コードが含まれていない。
     --trust-remote-code
     --reasoning-parser qwen3
     --enable-auto-tool-choice --tool-call-parser qwen3_xml
-    # glm と違い --kv-cache-dtype fp8 を付けないのは、QSA の都合で KV に fp8 を使えないため
+    # QSA の KV キャッシュは FP8 非対応。
     --mamba-ssm-cache-dtype bfloat16
   )
   if [ "$QWEN_SPEC_CONFIG" != none ]; then

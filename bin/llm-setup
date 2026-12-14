@@ -23,7 +23,7 @@ for v in VLLM_PROFILE VLLM_SETUP_PROFILES VLLM_SERVED_NAME VLLM_MAX_MODEL_LEN VL
   [ -z "${!v:-}" ] || dropped+=" $v"
 done
 if [ -n "$dropped" ]; then
-  echo "NOTE:$dropped no longer read; choose the model with env in $here/.miserc.local.toml" \
+  echo "NOTE: unsupported LLM settings:$dropped. Choose a model with env in $here/.miserc.local.toml" \
     "(glm, qwen3.8-flash-next or qwen4) and tune it with GLM_*, QWEN_* (qwen3.8-flash-next) or QWEN4_*" >&2
 fi
 LLM_SETUP_ENGINES="${LLM_SETUP_ENGINES:-$LLM_ENGINE}"
@@ -41,9 +41,9 @@ for e in $LLM_SETUP_ENGINES; do
 done
 want="$LLM_ENGINE $("$here/bin/$LLM_ENGINE" id)"
 
-# mise bootstrap の state = "absent" に任せないのは、新しいユニットより先に旧ユニットを止める順序にならないことがあるため
+# ポートの競合を避けるため dev.mise.vllm の停止後に dev.mise.llm を登録する。
 if systemctl --user cat "$LLM_LEGACY_UNIT" >/dev/null 2>&1; then
-  echo "== removing $LLM_LEGACY_UNIT (this service's old name)"
+  echo "== removing $LLM_LEGACY_UNIT"
   systemctl --user stop "$LLM_LEGACY_UNIT"
   "$mise" bootstrap services remove vllm
   if ! systemctl --user cat "$LLM_UNIT" >/dev/null 2>&1; then

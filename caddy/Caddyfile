@@ -11,7 +11,7 @@
 		respond 404
 	}
 
-	# 切り替え前は LLM API（vllm.key）が API 認証を担う。
+	# LLM API への直接転送は vllm.key で認証する。
 	# encode を掛けないのは、SSE を遅延させないため。
 	@llm_api path /llm-api/v1/models /llm-api/v1/chat/completions /llm-api/v1/completions /llm-api/v1/responses /llm-api/v1/responses/* /llm-api/v1/embeddings
 	handle @llm_api {

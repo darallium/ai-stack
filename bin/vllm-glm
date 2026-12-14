@@ -35,7 +35,7 @@ setup() {
   else
     rm -f "$GLM_STAMP"
     tmp="$GLM_RUNTIME_DIR/rootfs.new"
-    # 途中から再開せず最初からやり直すのは、4 GiB 超のレイヤーを一続きで読むため
+    # 4 GiB 超のレイヤーを連続したストリームとして展開する。
     for attempt in 1 2 3; do
       rm -rf "$tmp"
       mkdir -p "$tmp"
@@ -54,7 +54,7 @@ setup() {
   [ -x "$GLM_VENV/bin/python" ] \
     || "$mise" -C "$here" exec -- uv venv --managed-python --python 3.12 "$GLM_VENV"
   py="$GLM_VENV/bin/python"
-  # パスを .pth に直接書かず site.addsitedir を使うのは、取り出した dist-packages 内の .pth も処理させるため
+  # site.addsitedir は展開した dist-packages 内の .pth も処理する。
   "$py" - "$GLM_SITE" <<'PY'
 import sys, sysconfig
 from pathlib import Path
@@ -94,7 +94,7 @@ run() {
   [ -f "$GLM_MODEL_DIR/model.safetensors.index.json" ] || not_ready "model missing at $GLM_MODEL_DIR"
   VLLM_API_KEY=$("$here/bin/_secret" vllm.key)
   export VLLM_API_KEY
-  # 旧 vllm.env の設定用変数を渡さないのは、vLLM 自身の変数ではなく "Unknown vLLM environment variable" の警告になるため
+  # ai-stack の設定変数は vLLM の環境変数から除外する。
   export -n VLLM_PROFILE VLLM_SETUP_PROFILES VLLM_SERVED_NAME VLLM_MAX_MODEL_LEN VLLM_GPU_UTIL \
     VLLM_MAX_NUM_SEQS VLLM_MAX_BATCHED_TOKENS VLLM_SPEC_CONFIG
   export LD_LIBRARY_PATH="$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -130,7 +130,7 @@ run() {
     --cudagraph-capture-sizes 1 2 4 8 16 24 32
   )
   [ -z "$GLM_MAX_BATCHED_TOKENS" ] || args+=(--max-num-batched-tokens "$GLM_MAX_BATCHED_TOKENS")
-  # vllm コマンドを使わないのは、取り出した dist-packages に console script が無いため
+  # 展開した dist-packages には vllm コマンドのスクリプトが含まれない。
   exec "$GLM_VENV/bin/python" -c \
     'import sys; from vllm.entrypoints.cli.main import main; sys.argv[0] = "vllm"; sys.exit(main())' \
     "${args[@]}"

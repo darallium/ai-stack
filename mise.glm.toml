@@ -1,4 +1,2 @@
-# mise.spark.toml に書かないのは、.miserc.local.toml の env でモデルを選べるようにするため
-
 [env]
 LLM_ENGINE = "vllm-glm"

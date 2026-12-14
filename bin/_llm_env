@@ -1,10 +1,9 @@
 # shellcheck shell=bash disable=SC2034,SC2154
-# SC2034 と SC2154 を抑止するのは、ここで定義する変数を source する側が使い、here と engine は source する側が定義するため
+# source する側が here と engine を定義し、このファイルの変数を使う。
 cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/ai-stack"
 data_dir="${XDG_DATA_HOME:-$HOME/.local/share}/ai-stack"
 mise="$HOME/.local/bin/mise"
 
-# 旧名の vllm.env を読むのをやめないのは、llm.env へ改名していないホストの設定もそのまま効かせるため
 for env_file in vllm.env llm.env; do
   if [ -f "$cfg_dir/$env_file" ]; then
     set -a
@@ -33,10 +32,9 @@ is_spark() {
 
 select_engine() {
   if [ -z "${LLM_ENGINE:-}" ]; then
-    # mise -C を使わないのは、-C 先の .miserc.local.toml を mise が読まないため
+    # リポジトリを作業ディレクトリにして .miserc.local.toml を読み込ませる。
     LLM_ENGINE=$(cd "$here" && "$mise" exec -- printenv LLM_ENGINE 2>/dev/null || true)
   fi
-  # 未選択で止めないのは、.miserc.local.toml にモデルを書いていない Spark でも Qwen4 をそのまま動かすため
   LLM_ENGINE="${LLM_ENGINE:-maya-qwen4}"
   case " $LLM_ENGINES " in
     *" $LLM_ENGINE "*) ;;
@@ -47,7 +45,7 @@ select_engine() {
   esac
 }
 
-# 対象外ホストや未セットアップで失敗 (非 0) にしないのは、systemd に再起動を繰り返させないため
+# 準備待ちは正常終了し、systemd の再起動ループを防ぐ。
 not_ready() {
   echo "$engine: $1; run: mise run llm:setup" >&2
   exit 0
@@ -89,7 +87,6 @@ all_present() {
 download_model() {
   local id=$1 rev=$2 dir=$3 need_gib=$4 avail
   shift 4
-  # REVISION だけで判断しないのは、同じリビジョンから別の量子化のファイルを後から取得することがあるため
   if [ -f "$dir/REVISION" ] && [ "$(cut -d' ' -f1 "$dir/REVISION")" = "$rev" ] && all_present "$dir" "$@"; then
     echo "already downloaded: $id @ $rev"
     return 0
@@ -107,7 +104,7 @@ download_model() {
   fi
   if [ -f "$dir/SHA256SUMS.txt" ]; then
     echo "verifying the downloaded files against SHA256SUMS.txt"
-    # 一覧の全ファイルを検証しないのは、取得しない他の量子化のファイルも一覧に載っているため
+    # 配布元の一覧にはダウンロード対象外の量子化ファイルも含まれる。
     if ! (cd "$dir" && sha256sum --check --ignore-missing --quiet SHA256SUMS.txt); then
       echo "$engine: sha256 mismatch in $dir (above); delete the listed file and rerun" >&2
       exit 1

@@ -1,8 +1,7 @@
-"""パックを直接書き換えずビューを作るのは、veloGB10 や exllamav3 からもパックをそのまま使えるようにしておくため。
+"""元のモデルパックを保持したまま vLLM 用のビューを作る。
 
-重複テンソルを持つシャードをシンボリックリンクにせず、重複を除いたコピーにするのは、vLLM が index ではなく
-ファイル内の全テンソルを読み、index 再生成ツールも重複を拒否するため (HermiHg-MTP 版は MTP ヘッドの
-59 テンソルを model-00007 と zz_mtp_head_hermihg の両方に持つ)。
+vLLM とインデックス生成ツールはシャード内の全テンソルを読む。
+重複があるシャードは、インデックスが別のシャードを指すテンソルを除いたコピーにする。
 """
 import argparse
 import json
@@ -65,7 +64,7 @@ def write_filtered(src: Path, dst: Path, drop: set[str]) -> None:
 
 
 def alias_lm_head(cfg_path: Path) -> None:
-    # lm_head を改名せず別名を足すのは、MTP 側の lm_head が vLLM でも lm_head という名前で引かれるため
+    # MTP ヘッドは lm_head、本体の vLLM 側のヘッドは language_model.lm_head を参照する。
     cfg = json.loads(cfg_path.read_text())
     holders = [cfg, cfg.get("text_config") or {}]
     added = 0
