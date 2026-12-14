@@ -17,15 +17,28 @@ QWEN4_STAMP="$QWEN4_MAYA_DIR/AI_STACK_SETUP"
 QWEN4_MODEL_ID="${QWEN4_MODEL_ID:-SC117/Qwen4-35B-A3B-abliterated-UD-GGUF}"
 QWEN4_MODEL_REVISION="${QWEN4_MODEL_REVISION:-4506910f25535c114bb2139213518677e6c1335e}"
 QWEN4_MODEL_DIR="${QWEN4_MODEL_DIR:-$HOME/models/$(basename "$QWEN4_MODEL_ID")}"
-QWEN4_QUANT="${QWEN4_QUANT:-UD-Q8_K_XL}"
+QWEN4_QUANT="${QWEN4_QUANT:-BF16}"
 QWEN4_QUANT_DIR="$QWEN4_MODEL_DIR/$QWEN4_QUANT"
 QWEN4_MMPROJ=mmproj-BF16.gguf
-QWEN4_FILES=(
-  "$QWEN4_QUANT/Qwen4-35B-A3B-abliterated-$QWEN4_QUANT-00001-of-00002.gguf"
-  "$QWEN4_QUANT/Qwen4-35B-A3B-abliterated-$QWEN4_QUANT-00002-of-00002.gguf"
-  "$QWEN4_MMPROJ"
-  SHA256SUMS.txt
+QWEN4_LORA=Qwen4-35B-A3B-abliterated-P3-LoRA-r2-F16.gguf
+# BF16 を SC117 から取らないのは、SC117 が BF16 を配らず、同じ abliteration を厳密な rank-2 の LoRA として配っているため
+QWEN4_BASE_ID=unsloth/Qwen4-35B-A3B-GGUF
+QWEN4_BASE_REVISION=400b9113d44de8dfb8541a690aebbeaf8f597d3b
+QWEN4_BASE_DIR="${QWEN4_BASE_DIR:-$HOME/models/$(basename "$QWEN4_BASE_ID")}"
+QWEN4_BASE_SUMS=(
+  "395c2816afa6350a6ad980d892c562912962d59c3057bde68c186536ead23bf1  BF16/Qwen4-35B-A3B-BF16-00001-of-00003.gguf"
+  "abb6e4ca93dbed61788cddb2d27e2c9d1f8b75997a86637c54a234b05d79bbb4  BF16/Qwen4-35B-A3B-BF16-00002-of-00003.gguf"
+  "44bd68cdb9d018921156a0f8616163ca89876c37f61152f8ecb88f6496d11dc9  BF16/Qwen4-35B-A3B-BF16-00003-of-00003.gguf"
 )
+if [ "$QWEN4_QUANT" = BF16 ]; then
+  QWEN4_PARTS=(Qwen4-35B-A3B-abliterated-BF16-0000{1,2,3}-of-00003.gguf)
+  QWEN4_FILES=("$QWEN4_MMPROJ" "$QWEN4_LORA" SHA256SUMS.txt)
+  QWEN4_SOURCE="$QWEN4_BASE_ID@$QWEN4_BASE_REVISION/BF16+$QWEN4_MODEL_ID@$QWEN4_MODEL_REVISION/$QWEN4_LORA"
+else
+  QWEN4_PARTS=(Qwen4-35B-A3B-abliterated-"$QWEN4_QUANT"-0000{1,2}-of-00002.gguf)
+  QWEN4_FILES=("${QWEN4_PARTS[@]/#/$QWEN4_QUANT/}" "$QWEN4_MMPROJ" SHA256SUMS.txt)
+  QWEN4_SOURCE="$QWEN4_MODEL_ID@$QWEN4_MODEL_REVISION/$QWEN4_QUANT"
+fi
 # 公開名を Qwen4 のものにしないのは、LiteLLM の SPARK_VLLM_MODEL を書き換えずに同じモデルとして扱わせるため
 QWEN4_SERVED_NAME="${QWEN4_SERVED_NAME:-Qwen3.8-Flash-Next-Uncensored-EXL3-3bpw}"
 QWEN4_MAX_MODEL_LEN="${QWEN4_MAX_MODEL_LEN:-1048576}"
@@ -54,17 +67,41 @@ if [ "$QWEN4_MAX_NUM_SEQS" -gt 1 ] && [ "$QWEN4_DRAFTING" != off ]; then
   exit 1
 fi
 # ID を Maya とモデルの版だけにしないのは、Maya が文脈長などを起動時でなくセットアップ時に設定ファイルへ書き込むため
-QWEN4_SETUP_ID="maya@$QWEN4_MAYA_REV model=$QWEN4_MODEL_ID@$QWEN4_MODEL_REVISION/$QWEN4_QUANT ctx=$QWEN4_MAX_MODEL_LEN seqs=$QWEN4_MAX_NUM_SEQS drafting=$QWEN4_DRAFTING name=$QWEN4_SERVED_NAME"
+QWEN4_SETUP_ID="maya@$QWEN4_MAYA_REV model=$QWEN4_SOURCE ctx=$QWEN4_MAX_MODEL_LEN seqs=$QWEN4_MAX_NUM_SEQS drafting=$QWEN4_DRAFTING name=$QWEN4_SERVED_NAME"
+
+merge_bf16() {
+  local out="$QWEN4_QUANT_DIR" stamp="$QWEN4_QUANT_DIR/AI_STACK_MERGED"
+  if [ "$(cat "$stamp" 2>/dev/null || true)" = "$QWEN4_SOURCE" ] && all_present "$out" "${QWEN4_PARTS[@]}"; then
+    echo "already merged"
+    return 0
+  fi
+  echo "verifying $QWEN4_BASE_ID BF16 against the pinned sha256"
+  if ! (cd "$QWEN4_BASE_DIR" && printf '%s\n' "${QWEN4_BASE_SUMS[@]}" | sha256sum --check --quiet); then
+    echo "$engine: sha256 mismatch in $QWEN4_BASE_DIR (above); delete the listed file and rerun" >&2
+    exit 1
+  fi
+  rm -f "$stamp"
+  mkdir -p "$out"
+  "$mise" -C "$here" exec -- uv run --no-project --with numpy==2.3.5 -- python -I "$here/bin/_qwen4_lora_merge.py" \
+    "$QWEN4_MAYA_DIR/tools" "$QWEN4_MODEL_DIR/$QWEN4_LORA" "$out" Qwen4-35B-A3B-abliterated-BF16 \
+    "$QWEN4_BASE_DIR"/BF16/Qwen4-35B-A3B-BF16-0000{1,2,3}-of-00003.gguf
+  printf '%s' "$QWEN4_SOURCE" > "$stamp"
+}
 
 setup() {
   local maya="$QWEN4_MAYA_DIR" link="$QWEN4_QUANT_DIR/$QWEN4_MMPROJ" prev="" backends
 
-  echo "== $engine 1/4 model: $QWEN4_MODEL_ID $QWEN4_QUANT -> $QWEN4_MODEL_DIR (resumable)"
-  download_model "$QWEN4_MODEL_ID" "$QWEN4_MODEL_REVISION" "$QWEN4_MODEL_DIR" 64 "${QWEN4_FILES[@]}"
-  # リンクを省かないのは、Maya が自前 GGUF の mmproj をシャードと同じフォルダからしか探さないため
-  [ -e "$link" ] || ln -sfn "../$QWEN4_MMPROJ" "$link"
+  echo "== $engine 1/5 model: $QWEN4_SOURCE -> $QWEN4_QUANT_DIR (resumable)"
+  if [ "$QWEN4_QUANT" = BF16 ]; then
+    download_model "$QWEN4_MODEL_ID" "$QWEN4_MODEL_REVISION" "$QWEN4_MODEL_DIR" 1 "${QWEN4_FILES[@]}"
+    # 取得分の 115 GiB だけを確かめないのは、続く合成が同じディスクに BF16 の 72 GiB をもう一度書くため
+    download_model "$QWEN4_BASE_ID" "$QWEN4_BASE_REVISION" "$QWEN4_BASE_DIR" 190 \
+      BF16/Qwen4-35B-A3B-BF16-0000{1,2,3}-of-00003.gguf
+  else
+    download_model "$QWEN4_MODEL_ID" "$QWEN4_MODEL_REVISION" "$QWEN4_MODEL_DIR" 64 "${QWEN4_FILES[@]}"
+  fi
 
-  echo "== $engine 2/4 Project Maya source: $QWEN4_MAYA_REPO @ $QWEN4_MAYA_REV"
+  echo "== $engine 2/5 Project Maya source: $QWEN4_MAYA_REPO @ $QWEN4_MAYA_REV"
   [ -d "$maya/.git" ] || git clone --quiet --filter=blob:none --no-checkout "$QWEN4_MAYA_REPO" "$maya"
   # HEAD だけで判断しないのは、--no-checkout の clone 直後は HEAD が既定ブランチを指したまま作業ツリーが空のため
   if [ "$(git -C "$maya" rev-parse --verify --quiet HEAD || true)" != "$QWEN4_MAYA_REV" ] || [ ! -f "$maya/maya.sh" ]; then
@@ -73,7 +110,16 @@ setup() {
     git -C "$maya" checkout --quiet --force --detach "$QWEN4_MAYA_REV"
   fi
 
-  echo "== $engine 3/4 Project Maya setup: maya-qwen4moe build, tokenizer, config ($QWEN4_SETUP_ID)"
+  echo "== $engine 3/5 BF16: $QWEN4_LORA merged into $QWEN4_BASE_ID"
+  if [ "$QWEN4_QUANT" = BF16 ]; then
+    merge_bf16
+  else
+    echo "not used by $QWEN4_QUANT"
+  fi
+  # リンクを省かないのは、Maya が自前 GGUF の mmproj をシャードと同じフォルダからしか探さないため
+  [ -e "$link" ] || ln -sfn "../$QWEN4_MMPROJ" "$link"
+
+  echo "== $engine 4/5 Project Maya setup: maya-qwen4moe build, tokenizer, config ($QWEN4_SETUP_ID)"
   [ -f "$QWEN4_STAMP" ] && prev=$(cat "$QWEN4_STAMP")
   if [ "$prev" = "$QWEN4_SETUP_ID" ] && [ -x "$QWEN4_ENGINE" ] && [ -f "$QWEN4_MAYA_CONFIG" ]; then
     echo "already set up"
@@ -109,7 +155,7 @@ print("model_name:", cfg["model_name"], "| args:", " ".join(map(str, cfg["args"]
 PY
   fi
 
-  echo "== $engine 4/4 engine check"
+  echo "== $engine 5/5 engine check"
   backends=$("$QWEN4_ENGINE" --backends)
   echo "maya-qwen4moe backends: $backends"
   case " $backends " in

@@ -24,7 +24,7 @@ Open WebUI のバックアップは、systemd timer が毎日 03:30 に作成し
 - Linux と systemd の user サービス、`git`、`curl` が必要です。
 - mise 2026.11.0 以降と Nix 2.24 以降が必要です。Nix では `nix-command` と `flakes` を有効にしてください。
 - リポジトリは `~/workdir/ai-stack` に置きます。`mise.toml` のサービス定義がこのパスを参照します。
-- LLM API を使う場合は DGX Spark（aarch64 / GB10）、CUDA 13、`gcc`、`g++`、`cmake`、Python 3.10 以降と `python3-venv` が必要です。空き容量は、ランタイムを含めて選んだモデルごとに見込んでください。目安は Qwen4 で約 65 GiB、Qwen3.8-Flash-Next で約 85 GiB、GLM で約 120 GiB です。
+- LLM API を使う場合は DGX Spark（aarch64 / GB10）、CUDA 13、`gcc`、`g++`、`cmake`、Python 3.10 以降と `python3-venv` が必要です。空き容量は、ランタイムを含めて選んだモデルごとに見込んでください。目安は Qwen4 で約 190 GiB、Qwen3.8-Flash-Next で約 85 GiB、GLM で約 120 GiB です。
 
 Nix の機能は `nix config show experimental-features` で確認できます。無効な場合は、Nix の設定で `experimental-features = nix-command flakes` を指定してください。
 
@@ -88,7 +88,7 @@ Spark では一度に 1 モデルを起動します。どのモデルも `dev.mi
 
 | `.miserc.local.toml` の名前 | モデル | ランタイム | 主な既定値 |
 | --- | --- | --- | --- |
-| `qwen4`（既定） | `SC117/Qwen4-35B-A3B-abliterated-UD-GGUF` の `UD-Q8_K_XL` | Project Maya v1.2.16 の `maya-qwen4moe`（GGUF をそのまま読む） | 文脈長 1,048,576、Q8 KV、同時に 4 リクエスト、投機的デコードなし、画像入力あり（画像エンコーダーは CPU で実行） |
+| `qwen4`（既定） | `unsloth/Qwen4-35B-A3B-GGUF` の `BF16` に、`SC117/Qwen4-35B-A3B-abliterated-UD-GGUF` の abliteration 用 LoRA を合成したもの | Project Maya v1.2.16 の `maya-qwen4moe`（GGUF をそのまま読む） | 量子化なし（BF16）、文脈長 1,048,576、Q8 KV、同時に 4 リクエスト、投機的デコードなし、画像入力あり（画像エンコーダーは CPU で実行） |
 | `qwen3.8-flash-next` | `doth4580/Lygodactylus-FlashNext-Uncensored-3bpw-HermiHg-MTP` | vLLM 0.29.0、exllamav3、vllm-exl3 | 文脈長 131,072、BF16 KV、MTP で投機的デコード |
 | `glm` | `MikeRoz/GLM-5.3-Flash-Uncensored-2.51bpw-h6-exl3` | one-spark の公開イメージから取り出した vLLM | 文脈長 65,536、FP8 KV、投機的デコードなし |
 
@@ -115,7 +115,8 @@ Qwen4 の設定は、Project Maya がセットアップ時に `~/.local/share/ai
 - `QWEN4_MAX_NUM_SEQS`（1〜8）は同時に処理するリクエスト数です。リクエストごとに全文脈長ぶんの KV を確保するため、既定の 1,048,576 トークン × 4 では状態だけで約 44 GiB を使います。
 - Project Maya は 2 件以上を同時に処理するとき MTP を使いません。このため `QWEN4_DRAFTING` は 1 件ずつ処理する場合だけ選べます。選択肢は `mtp`（常に使う）、`measure`（初回起動時に速くなるかを測って決める）、`off`（使わない）です。
 - 1 件だけを速く返したい場合は、`QWEN4_MAX_NUM_SEQS=1` で MTP を使う構成にできます。この場合 `QWEN4_DRAFTING` の既定は `mtp` です。
-- `QWEN4_QUANT` の既定は、配布されている中で最も精度の高い `UD-Q8_K_XL`（約 62 GB）です。容量やメモリが足りない場合は `UD-Q5_K_XL` などを指定できます。
+- `QWEN4_QUANT` の既定は `BF16` で、量子化していない重みを使います。SC117 は BF16 を配布していません。代わりに、同じ abliteration を厳密な rank-2 の LoRA（`Qwen4-35B-A3B-abliterated-P3-LoRA-r2-F16.gguf`）として公開しています。セットアップでは unsloth の BF16（約 113 GB）を取得し、sha256 を確かめます。そのうえで、LoRA を対象の 78 テンソルに足し込みます。合成した 3 ファイルは `~/models/Qwen4-35B-A3B-abliterated-UD-GGUF/BF16/` に置かれます。取得元の `~/models/Qwen4-35B-A3B-GGUF` は、合成し直す場合のために残します。
+- BF16 は重みだけで約 72 GB、n-gram 表が約 41 GB あります。4 並列 × 1,048,576 トークンの KV と合わせると、統合メモリの 121 GB に収まりません。収まらないエキスパートと表は SSD から読むため、Q8 より生成が遅くなります。速度を優先する場合は、`QWEN4_QUANT=UD-Q8_K_XL` のように SC117 が配布する量子化を指定してください。
 
 Project Maya は `/v1/chat/completions`、`/v1/responses`、`/v1/messages`、`/v1/models` を提供し、`/v1/completions` と `/v1/embeddings` には 404 を返します。
 
