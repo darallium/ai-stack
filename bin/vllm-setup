@@ -18,11 +18,20 @@ fi
 mise="$HOME/.local/bin/mise"
 declare -A rebuilt_profiles=()
 
+all_present() {
+  local dir=$1 f
+  shift
+  for f in "$@"; do
+    [ -e "$dir/$f" ] || return 1
+  done
+}
+
 # 結果を戻り値でなく rebuilt_profiles で返すのは、if の条件部で呼ぶと関数内の set -e が効かなくなるため
 download_model() {
   local profile=$1 id=$2 rev=$3 dir=$4 need_gib=$5 avail
   shift 5
-  if [ -f "$dir/REVISION" ] && [ "$(cut -d' ' -f1 "$dir/REVISION")" = "$rev" ]; then
+  # REVISION だけで判断しないのは、同じリビジョンから別の量子化のファイルを後から取得することがあるため
+  if [ -f "$dir/REVISION" ] && [ "$(cut -d' ' -f1 "$dir/REVISION")" = "$rev" ] && all_present "$dir" "$@"; then
     echo "already downloaded: $id @ $rev"
     return 0
   fi
@@ -116,7 +125,7 @@ setup_qwen() {
   local maya="$QWEN_MAYA_DIR" link="$QWEN_QUANT_DIR/$QWEN_MMPROJ" prev="" backends
 
   echo "== qwen 1/4 model: $QWEN_MODEL_ID $QWEN_QUANT -> $QWEN_MODEL_DIR (resumable)"
-  download_model qwen "$QWEN_MODEL_ID" "$QWEN_MODEL_REVISION" "$QWEN_MODEL_DIR" 46 "${QWEN_FILES[@]}"
+  download_model qwen "$QWEN_MODEL_ID" "$QWEN_MODEL_REVISION" "$QWEN_MODEL_DIR" 64 "${QWEN_FILES[@]}"
   # リンクを置くのは、Maya が自前 GGUF の mmproj をシャードと同じフォルダからしか探さないため
   [ -e "$link" ] || ln -sfn "../$QWEN_MMPROJ" "$link"
 
@@ -152,12 +161,19 @@ setup_qwen() {
     )
     [ -f "$QWEN_MAYA_CONFIG" ] || { echo "vllm-setup: Maya wrote no $QWEN_MAYA_CONFIG" >&2; exit 1; }
     # model_name を CLI で渡さないのは、Maya にその指定先が無いため (再セットアップでも Maya はこの値を保つ)
-    "$maya/.venv/bin/python" -I - "$QWEN_MAYA_CONFIG" "$QWEN_SERVED_NAME" <<'PY'
+    # --parallel を maya.sh --setup に渡さないのは、qwen4moe のセットアップがそれを設定ファイルへ書かないため
+    "$maya/.venv/bin/python" -I - "$QWEN_MAYA_CONFIG" "$QWEN_SERVED_NAME" "$QWEN_MAX_NUM_SEQS" <<'PY'
 import json, sys
 from pathlib import Path
 
-path, name = Path(sys.argv[1]), sys.argv[2]
+path, name, seqs = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
 cfg = json.loads(path.read_text(encoding="utf-8-sig"))
+args = cfg["args"]
+while "--parallel" in args:
+    i = args.index("--parallel")
+    del args[i:i + 2]
+if seqs > 1:
+    args += ["--parallel", str(seqs)]
 cfg["model_name"] = name
 cfg["web_ui"] = False
 path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")

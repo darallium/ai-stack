@@ -40,7 +40,7 @@ QWEN_STAMP="$QWEN_MAYA_DIR/AI_STACK_SETUP"
 QWEN_MODEL_ID="${QWEN_MODEL_ID:-SC117/Qwen4-35B-A3B-abliterated-UD-GGUF}"
 QWEN_MODEL_REVISION="${QWEN_MODEL_REVISION:-4506910f25535c114bb2139213518677e6c1335e}"
 QWEN_MODEL_DIR="${QWEN_MODEL_DIR:-$HOME/models/$(basename "$QWEN_MODEL_ID")}"
-QWEN_QUANT=UD-Q5_K_XL
+QWEN_QUANT="${QWEN_QUANT:-UD-Q8_K_XL}"
 QWEN_QUANT_DIR="$QWEN_MODEL_DIR/$QWEN_QUANT"
 QWEN_MMPROJ=mmproj-BF16.gguf
 QWEN_FILES=(
@@ -51,9 +51,8 @@ QWEN_FILES=(
 )
 # 旧 EXL3 版の公開名を引き継ぐのは、LiteLLM の SPARK_VLLM_MODEL を書き換えずに同じモデルとして扱わせるため
 QWEN_SERVED_NAME="${QWEN_SERVED_NAME:-Qwen3.8-Flash-Next-Uncensored-EXL3-3bpw}"
-QWEN_MAX_MODEL_LEN="${QWEN_MAX_MODEL_LEN:-131072}"
-# QWEN_SPEC_CONFIG (vLLM の JSON) を読み替えないのは、Maya の --drafting と値の意味が対応しないため
-QWEN_DRAFTING="${QWEN_DRAFTING:-mtp}"
+QWEN_MAX_MODEL_LEN="${QWEN_MAX_MODEL_LEN:-1048576}"
+QWEN_MAX_NUM_SEQS="${QWEN_MAX_NUM_SEQS:-4}"
 
 case "$VLLM_PROFILE" in
   glm)
@@ -66,8 +65,10 @@ case "$VLLM_PROFILE" in
   qwen)
     QWEN_SERVED_NAME="${VLLM_SERVED_NAME:-$QWEN_SERVED_NAME}"
     QWEN_MAX_MODEL_LEN="${VLLM_MAX_MODEL_LEN:-$QWEN_MAX_MODEL_LEN}"
+    QWEN_MAX_NUM_SEQS="${VLLM_MAX_NUM_SEQS:-$QWEN_MAX_NUM_SEQS}"
     VLLM_SERVED_NAME=$QWEN_SERVED_NAME
     VLLM_MAX_MODEL_LEN=$QWEN_MAX_MODEL_LEN
+    VLLM_MAX_NUM_SEQS=$QWEN_MAX_NUM_SEQS
     ;;
   *)
     echo "VLLM_PROFILE must be glm or qwen (got '$VLLM_PROFILE')" >&2
@@ -75,6 +76,18 @@ case "$VLLM_PROFILE" in
     ;;
 esac
 
+# 1048576 と 8 を超える値を通さないのは、Qwen4 の学習時の位置数と Maya の --parallel の受け付ける数がそこまでのため
+if ! [[ "$QWEN_MAX_MODEL_LEN" =~ ^[0-9]+$ ]] || [ "$QWEN_MAX_MODEL_LEN" -lt 8192 ] || [ "$QWEN_MAX_MODEL_LEN" -gt 1048576 ]; then
+  echo "QWEN_MAX_MODEL_LEN must be 8192..1048576 for Qwen4 on Project Maya (got '$QWEN_MAX_MODEL_LEN')" >&2
+  return 1
+fi
+if ! [[ "$QWEN_MAX_NUM_SEQS" =~ ^[1-8]$ ]]; then
+  echo "QWEN_MAX_NUM_SEQS must be 1..8 for Qwen4 on Project Maya (got '$QWEN_MAX_NUM_SEQS')" >&2
+  return 1
+fi
+# QWEN_SPEC_CONFIG (vLLM の JSON) を読み替えないのは、Maya の --drafting と値の意味が対応しないため
+# 並列時の既定を mtp にしないのは、Maya の qwen4moe が 2 件以上を同時に処理するときは下書きを作らないため
+QWEN_DRAFTING="${QWEN_DRAFTING:-$([ "$QWEN_MAX_NUM_SEQS" -gt 1 ] && echo off || echo mtp)}"
 case "$QWEN_DRAFTING" in
   mtp | measure | off) ;;
   *)
@@ -82,8 +95,12 @@ case "$QWEN_DRAFTING" in
     return 1
     ;;
 esac
+if [ "$QWEN_MAX_NUM_SEQS" -gt 1 ] && [ "$QWEN_DRAFTING" != off ]; then
+  echo "QWEN_DRAFTING=$QWEN_DRAFTING needs QWEN_MAX_NUM_SEQS=1 (got $QWEN_MAX_NUM_SEQS)" >&2
+  return 1
+fi
 # 文脈長などを含めるのは、Maya はそれらを起動時でなくセットアップ時に設定ファイルへ書き込むため
-QWEN_SETUP_ID="maya@$QWEN_MAYA_REV model=$QWEN_MODEL_ID@$QWEN_MODEL_REVISION/$QWEN_QUANT ctx=$QWEN_MAX_MODEL_LEN drafting=$QWEN_DRAFTING name=$QWEN_SERVED_NAME"
+QWEN_SETUP_ID="maya@$QWEN_MAYA_REV model=$QWEN_MODEL_ID@$QWEN_MODEL_REVISION/$QWEN_QUANT ctx=$QWEN_MAX_MODEL_LEN seqs=$QWEN_MAX_NUM_SEQS drafting=$QWEN_DRAFTING name=$QWEN_SERVED_NAME"
 
 is_spark() {
   [ "$(uname -m)" = aarch64 ] \

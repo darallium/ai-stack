@@ -91,7 +91,7 @@ case "$VLLM_PROFILE" in
     export PATH="$CUDA_HOME/bin:$PATH"
     set_defaults MAYA_WEB_UI=0
     echo "vllm: profile=qwen engine=Project Maya maya-qwen4moe model=$QWEN_MODEL_ID/$QWEN_QUANT" \
-      "served_name=$QWEN_SERVED_NAME max_context=$QWEN_MAX_MODEL_LEN drafting=$QWEN_DRAFTING" \
+      "served_name=$QWEN_SERVED_NAME max_context=$QWEN_MAX_MODEL_LEN max_num_seqs=$QWEN_MAX_NUM_SEQS drafting=$QWEN_DRAFTING" \
       "engine_log=${QWEN_MAYA_CONFIG%.json}.log ${effective[*]}"
     exec "$QWEN_MAYA_DIR/maya.sh" --config "$QWEN_MAYA_CONFIG" --plain --host 127.0.0.1 --port 8001
     ;;
