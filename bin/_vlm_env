@@ -1,5 +1,5 @@
 # shellcheck shell=bash disable=SC2034
-# bin/_vllm_env を共有しないのは、VLLM_PROFILE の切り替えなど GLM/Qwen 側の操作が Qwen3-VL (dev.mise.vlm) に影響しないようにするため
+# bin/_llm_env を共有しないのは、モデルの切り替えなど LLM 側の操作が Qwen3-VL (dev.mise.vlm) に影響しないようにするため
 cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/ai-stack"
 data_dir="${XDG_DATA_HOME:-$HOME/.local/share}/ai-stack"
 

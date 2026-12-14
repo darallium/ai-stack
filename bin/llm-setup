@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+set -euo pipefail
+here=$(cd "$(dirname "$0")/.." && pwd)
+cd "$HOME"
+engine="llm-setup"
+
+# shellcheck source=bin/_llm_env
+. "$here/bin/_llm_env"
+
+if ! is_spark; then
+  if [ "${1:-}" = --if-spark ]; then
+    echo "llm-setup: not a DGX Spark; skipping"
+    exit 0
+  fi
+  echo "llm-setup: DGX Spark (aarch64 / GB10) only" >&2
+  exit 1
+fi
+
+select_engine
+dropped=""
+for v in VLLM_PROFILE VLLM_SETUP_PROFILES VLLM_SERVED_NAME VLLM_MAX_MODEL_LEN VLLM_GPU_UTIL \
+  VLLM_MAX_NUM_SEQS VLLM_MAX_BATCHED_TOKENS VLLM_SPEC_CONFIG; do
+  [ -z "${!v:-}" ] || dropped+=" $v"
+done
+if [ -n "$dropped" ]; then
+  echo "NOTE:$dropped no longer read; choose the model with env in $here/.miserc.local.toml" \
+    "(glm, qwen3.8-flash-next or qwen4) and tune it with GLM_*, QWEN_* (qwen3.8-flash-next) or QWEN4_*" >&2
+fi
+LLM_SETUP_ENGINES="${LLM_SETUP_ENGINES:-$LLM_ENGINE}"
+for e in $LLM_SETUP_ENGINES; do
+  case " $LLM_ENGINES " in
+    *" $e "*) ;;
+    *)
+      echo "llm-setup: unknown engine '$e' in LLM_SETUP_ENGINES (one of: $LLM_ENGINES)" >&2
+      exit 1
+      ;;
+  esac
+done
+for e in $LLM_SETUP_ENGINES; do
+  "$here/bin/$e" setup
+done
+want="$LLM_ENGINE $("$here/bin/$LLM_ENGINE" id)"
+
+# mise bootstrap の state = "absent" に任せないのは、新しいユニットより先に旧ユニットを止める順序にならないことがあるため
+if systemctl --user cat "$LLM_LEGACY_UNIT" >/dev/null 2>&1; then
+  echo "== removing $LLM_LEGACY_UNIT (this service's old name)"
+  systemctl --user stop "$LLM_LEGACY_UNIT"
+  "$mise" bootstrap services remove vllm
+  if ! systemctl --user cat "$LLM_UNIT" >/dev/null 2>&1; then
+    echo "== installing $LLM_UNIT"
+    (cd "$here" && "$mise" bootstrap services apply --yes)
+  fi
+fi
+
+echo "== service $LLM_UNIT (engine: $LLM_ENGINE)"
+if ! systemctl --user cat "$LLM_UNIT" >/dev/null 2>&1; then
+  echo "service not installed yet; run: mise bootstrap"
+elif ! systemctl --user is-active --quiet "$LLM_UNIT" || [ "$(cat "$LLM_RUNNING" 2>/dev/null || true)" != "$want" ]; then
+  systemctl --user reset-failed "$LLM_UNIT" 2>/dev/null || true
+  systemctl --user restart "$LLM_UNIT"
+  echo "restarted. API readiness takes a few minutes: journalctl --user -u $LLM_UNIT -f"
+else
+  echo "running and unchanged; not restarting"
+fi

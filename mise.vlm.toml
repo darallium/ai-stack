@@ -4,11 +4,11 @@ prompt = "This VLM host's Gateway LAN IP"
 
 [vars.ai_stack_spark_vllm_api_base]
 default = ""
-prompt = "Spark vLLM HTTPS base URL ending in /internal-vllm"
+prompt = "Spark LLM API HTTPS base URL ending in /internal-vllm"
 
 [vars.ai_stack_spark_vllm_model]
 default = ""
-prompt = "Spark vLLM model name"
+prompt = "Spark LLM API model name (its served name)"
 
 [vars.ai_stack_litellm_model_alias]
 default = ""

@@ -52,11 +52,17 @@ command = "~/workdir/ai-stack/bin/open-webui"
 restart = "on-failure"
 requires_tools = true
 
+[bootstrap.services.llm]
+scope = "user"
+description = "LLM API (127.0.0.1:8001): the model chosen by env in .miserc.local.toml (glm, qwen3.8-flash-next or qwen4)"
+command = "~/workdir/ai-stack/bin/llm"
+restart = "on-failure"
+
+# 宣言を消すだけにしないのは、mise が宣言の無くなったユニットを残すため (llm の旧名)
 [bootstrap.services.vllm]
 scope = "user"
-description = "LLM API: GLM-5.3-Flash EXL3 on vLLM / Qwen4-35B-A3B GGUF on Project Maya, VLLM_PROFILE in vllm.env (127.0.0.1:8001)"
-command = "~/workdir/ai-stack/bin/vllm"
-restart = "on-failure"
+state = "absent"
+command = "~/workdir/ai-stack/bin/llm"
 
 [bootstrap.services.docling]
 scope = "user"
@@ -93,7 +99,7 @@ unit = "backup-open-webui"
 [tasks.bootstrap]
 run = [
   "loginctl enable-linger \"$USER\" || echo 'WARN: enable-linger failed; services only run while logged in'",
-  "bin/vllm-setup",
+  "bin/llm-setup",
   "bin/vlm-setup",
 ]
 
@@ -105,13 +111,13 @@ run = "bin/searxng"
 description = "Run Open WebUI in the foreground"
 run = "bin/open-webui"
 
-[tasks.vllm]
-description = "Run vLLM in the foreground"
-run = "bin/vllm"
+[tasks.llm]
+description = "Run the selected LLM engine in the foreground"
+run = "bin/llm"
 
-[tasks."vllm:setup"]
-description = "Prepare the runtimes and models for all profiles (glm: vLLM, qwen: Project Maya), restarting the LLM service only if needed"
-run = "bin/vllm-setup"
+[tasks."llm:setup"]
+description = "Prepare the selected LLM engine (and LLM_SETUP_ENGINES), restarting the LLM service only if needed"
+run = "bin/llm-setup"
 
 [tasks.docling]
 description = "Run Docling Serve in the foreground"
@@ -135,4 +141,4 @@ run = "bin/backup-open-webui"
 
 [tasks.status]
 description = "Show daemon and timer state"
-run = "systemctl --user --no-pager status dev.mise.searxng dev.mise.open-webui dev.mise.vllm dev.mise.vlm dev.mise.docling dev.mise.caddy; systemctl --user list-timers --no-pager dev.mise.backup-open-webui-daily.timer"
+run = "systemctl --user --no-pager status dev.mise.searxng dev.mise.open-webui dev.mise.llm dev.mise.vlm dev.mise.docling dev.mise.caddy; systemctl --user list-timers --no-pager dev.mise.backup-open-webui-daily.timer"

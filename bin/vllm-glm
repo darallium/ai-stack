@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# 起動引数と環境変数は Public-Bytes/glm-5.3-one-spark の start.sh / serve-one-spark.sh (MIT) に合わせている
+set -euo pipefail
+here=$(cd "$(dirname "$0")/.." && pwd)
+cd "$HOME"
+engine="vllm-glm"
+
+# shellcheck source=bin/_llm_env
+. "$here/bin/_llm_env"
+
+GLM_IMAGE="${GLM_IMAGE:-ghcr.io/gitcommit90/glm-5.3-one-spark@sha256:ba6db0547b24162854948fb16cda68dd4408360e03aeba480edb8d3d876eaeef}"
+GLM_RUNTIME_DIR="${GLM_RUNTIME_DIR:-$data_dir/vllm-runtime}"
+GLM_ROOTFS="$GLM_RUNTIME_DIR/rootfs"
+GLM_SITE="$GLM_ROOTFS/usr/local/lib/python3.12/dist-packages"
+GLM_VENV="$GLM_RUNTIME_DIR/venv"
+GLM_STAMP="$GLM_RUNTIME_DIR/IMAGE"
+GLM_MODEL_ID="${GLM_MODEL_ID:-MikeRoz/GLM-5.3-Flash-Uncensored-2.51bpw-h6-exl3}"
+GLM_MODEL_REVISION="${GLM_MODEL_REVISION:-d6eb7f518c1a183f09bc677c1864b5a888625e27}"
+GLM_MODEL_DIR="${GLM_MODEL_DIR:-$HOME/models/$(basename "$GLM_MODEL_ID")}"
+GLM_SERVED_NAME="${GLM_SERVED_NAME:-GLM-5.3-Flash-Uncensored-EXL3-2.51bpw}"
+GLM_MAX_MODEL_LEN="${GLM_MAX_MODEL_LEN:-65536}"
+GLM_GPU_UTIL="${GLM_GPU_UTIL:-0.90}"
+GLM_MAX_NUM_SEQS="${GLM_MAX_NUM_SEQS:-4}"
+GLM_MAX_BATCHED_TOKENS="${GLM_MAX_BATCHED_TOKENS:-7168}"
+GLM_ID="image=$GLM_IMAGE model=$GLM_MODEL_ID@$GLM_MODEL_REVISION name=$GLM_SERVED_NAME ctx=$GLM_MAX_MODEL_LEN util=$GLM_GPU_UTIL seqs=$GLM_MAX_NUM_SEQS batched=$GLM_MAX_BATCHED_TOKENS"
+
+setup() {
+  local crane="$HOME/.nix-profile/bin/crane" tmp attempt py pth
+  [ -x "$crane" ] || { echo "$engine: $crane not found; run mise bootstrap first (nix:crane)" >&2; exit 1; }
+  mkdir -p "$GLM_RUNTIME_DIR"
+
+  echo "== $engine 1/5 runtime files from $GLM_IMAGE"
+  if [ -f "$GLM_STAMP" ] && [ "$(cat "$GLM_STAMP")" = "$GLM_IMAGE" ] && [ -d "$GLM_SITE/vllm" ]; then
+    echo "already extracted"
+  else
+    rm -f "$GLM_STAMP"
+    tmp="$GLM_RUNTIME_DIR/rootfs.new"
+    # 途中から再開せず最初からやり直すのは、4 GiB 超のレイヤーを一続きで読むため
+    for attempt in 1 2 3; do
+      rm -rf "$tmp"
+      mkdir -p "$tmp"
+      if "$crane" export --platform linux/arm64 "$GLM_IMAGE" - \
+        | tar -x -C "$tmp" usr/local/lib/python3.12/dist-packages opt/glm53; then
+        break
+      fi
+      echo "WARN: extraction attempt $attempt failed" >&2
+      [ "$attempt" -lt 3 ] || { echo "$engine: could not extract the runtime" >&2; exit 1; }
+    done
+    rm -rf "$GLM_ROOTFS"
+    mv "$tmp" "$GLM_ROOTFS"
+  fi
+
+  echo "== $engine 2/5 venv (Python 3.12, uv managed)"
+  [ -x "$GLM_VENV/bin/python" ] \
+    || "$mise" -C "$here" exec -- uv venv --managed-python --python 3.12 "$GLM_VENV"
+  py="$GLM_VENV/bin/python"
+  # パスを .pth に直接書かず site.addsitedir を使うのは、取り出した dist-packages 内の .pth も処理させるため
+  "$py" - "$GLM_SITE" <<'PY'
+import sys, sysconfig
+from pathlib import Path
+pth = Path(sysconfig.get_paths()["purelib"]) / "zz_ai_stack_vllm_runtime.pth"
+pth.write_text(f"import site; site.addsitedir({sys.argv[1]!r})\n")
+print("wrote", pth)
+PY
+
+  echo "== $engine 3/5 patches (.pth paths, one-spark start-time patch, per-layer EXL3 K)"
+  for pth in "$GLM_SITE"/*.pth; do
+    sed -i "s#/usr/local/lib/python3.12/dist-packages#$GLM_SITE#g" "$pth"
+  done
+  sed "s#/usr/local/lib/python3.12/dist-packages#$GLM_SITE#g" \
+    "$GLM_ROOTFS/opt/glm53/patch_glm_video_placeholders.py" > "$GLM_RUNTIME_DIR/patch_glm_video_placeholders.py"
+  (cd "$GLM_RUNTIME_DIR" && "$py" patch_glm_video_placeholders.py)
+  "$py" "$here/bin/_patch_exl3_per_layer_k.py" "$GLM_SITE/vllm/model_executor/layers/quantization/exl3.py"
+
+  echo "== $engine 4/5 import check"
+  "$py" - <<'PY'
+import torch, vllm, exllamav3_ext
+from vllm.model_executor.layers.quantization import get_quantization_config
+get_quantization_config("exl3")
+print("torch", torch.__version__, "cuda", torch.version.cuda, "| vllm", vllm.__version__,
+      "| exl3_moe", hasattr(exllamav3_ext, "exl3_moe"), "| gpu", torch.cuda.get_device_name(0))
+PY
+  printf '%s' "$GLM_IMAGE" > "$GLM_STAMP"
+
+  echo "== $engine 5/5 model: $GLM_MODEL_ID -> $GLM_MODEL_DIR (resumable)"
+  download_model "$GLM_MODEL_ID" "$GLM_MODEL_REVISION" "$GLM_MODEL_DIR" 100
+}
+
+run() {
+  local args
+  if [ ! -f "$GLM_STAMP" ] || [ "$(cat "$GLM_STAMP")" != "$GLM_IMAGE" ]; then
+    not_ready "runtime not prepared for $GLM_IMAGE"
+  fi
+  [ -f "$GLM_MODEL_DIR/model.safetensors.index.json" ] || not_ready "model missing at $GLM_MODEL_DIR"
+  VLLM_API_KEY=$("$here/bin/_secret" vllm.key)
+  export VLLM_API_KEY
+  # 旧 vllm.env の設定用変数を渡さないのは、vLLM 自身の変数ではなく "Unknown vLLM environment variable" の警告になるため
+  export -n VLLM_PROFILE VLLM_SETUP_PROFILES VLLM_SERVED_NAME VLLM_MAX_MODEL_LEN VLLM_GPU_UTIL \
+    VLLM_MAX_NUM_SEQS VLLM_MAX_BATCHED_TOKENS VLLM_SPEC_CONFIG
+  export LD_LIBRARY_PATH="$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  export PATH="$CUDA_HOME/bin:$HOME/.nix-profile/bin:$GLM_VENV/bin:$PATH"
+  set_defaults \
+    VLLM_NO_USAGE_STATS=1 DO_NOT_TRACK=1 \
+    GLOO_SOCKET_IFNAME=lo \
+    VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0 \
+    TORCH_CUDA_ARCH_LIST=12.1a FLASHINFER_CUDA_ARCH_LIST=12.1a CUTE_DSL_ARCH=sm_121a \
+    EXL3_FUSED_MOE=1 EXL3_MOE_ROW_TILE=0 EXL3_TEMP_ROWS_FUSED=128 \
+    EXL3_FAT_SORTED=0 EXL3_FAT_BATCHED=0 EXL3_FAT_KERNEL=1 \
+    GLM53_SUPPRESS_STOPS_IN_REASONING=1 GLM53_MIXED_PREFILL_CHUNK=skip \
+    GLM53_INDEXER_WORKSPACE=stock GLM53_SPINWAIT_MS=stock \
+    VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1800
+  echo "$engine: served_name=$GLM_SERVED_NAME max_model_len=$GLM_MAX_MODEL_LEN max_num_seqs=$GLM_MAX_NUM_SEQS" \
+    "max_batched_tokens=${GLM_MAX_BATCHED_TOKENS:-auto} gpu_util=$GLM_GPU_UTIL ${effective[*]}"
+  args=(
+    serve "$GLM_MODEL_DIR"
+    --served-model-name "$GLM_SERVED_NAME"
+    --host 127.0.0.1 --port 8001
+    --quantization exl3
+    --max-model-len "$GLM_MAX_MODEL_LEN"
+    --gpu-memory-utilization "$GLM_GPU_UTIL"
+    --max-num-seqs "$GLM_MAX_NUM_SEQS"
+    --enable-prefix-caching
+    --tensor-parallel-size 1
+    --tool-call-parser glm47 --enable-auto-tool-choice
+    --reasoning-parser glm45
+    --no-enable-flashinfer-autotune
+    --kv-cache-dtype fp8
+    --chat-template "$GLM_ROOTFS/opt/glm53/chat_template.jinja"
+    --limit-mm-per-prompt '{"image":2,"video":0}' --skip-mm-profiling
+    --cudagraph-capture-sizes 1 2 4 8 16 24 32
+  )
+  [ -z "$GLM_MAX_BATCHED_TOKENS" ] || args+=(--max-num-batched-tokens "$GLM_MAX_BATCHED_TOKENS")
+  # vllm コマンドを使わないのは、取り出した dist-packages に console script が無いため
+  exec "$GLM_VENV/bin/python" -c \
+    'import sys; from vllm.entrypoints.cli.main import main; sys.argv[0] = "vllm"; sys.exit(main())' \
+    "${args[@]}"
+}
+
+case "${1:-run}" in
+  id) printf '%s\n' "$GLM_ID" ;;
+  setup) setup ;;
+  run) run ;;
+  *) echo "usage: $0 [run|setup|id]" >&2; exit 2 ;;
+esac

@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# mw00/project-maya の docs/QWEN4.md と docs/DGX_SPARK.md に合わせている
+set -euo pipefail
+here=$(cd "$(dirname "$0")/.." && pwd)
+cd "$HOME"
+engine="maya-qwen4"
+
+# shellcheck source=bin/_llm_env
+. "$here/bin/_llm_env"
+
+QWEN4_MAYA_REPO=https://github.com/mw00/project-maya.git
+QWEN4_MAYA_REV=58ad9406b09306780e809c23f8ec70463f398b73 # mw00/project-maya v1.2.16
+QWEN4_MAYA_DIR="${QWEN4_MAYA_DIR:-$data_dir/maya}"
+QWEN4_MAYA_CONFIG="$QWEN4_MAYA_DIR/maya-qwen4.json"
+QWEN4_ENGINE="$QWEN4_MAYA_DIR/build/maya-qwen4moe"
+QWEN4_STAMP="$QWEN4_MAYA_DIR/AI_STACK_SETUP"
+QWEN4_MODEL_ID="${QWEN4_MODEL_ID:-SC117/Qwen4-35B-A3B-abliterated-UD-GGUF}"
+QWEN4_MODEL_REVISION="${QWEN4_MODEL_REVISION:-4506910f25535c114bb2139213518677e6c1335e}"
+QWEN4_MODEL_DIR="${QWEN4_MODEL_DIR:-$HOME/models/$(basename "$QWEN4_MODEL_ID")}"
+QWEN4_QUANT="${QWEN4_QUANT:-UD-Q8_K_XL}"
+QWEN4_QUANT_DIR="$QWEN4_MODEL_DIR/$QWEN4_QUANT"
+QWEN4_MMPROJ=mmproj-BF16.gguf
+QWEN4_FILES=(
+  "$QWEN4_QUANT/Qwen4-35B-A3B-abliterated-$QWEN4_QUANT-00001-of-00002.gguf"
+  "$QWEN4_QUANT/Qwen4-35B-A3B-abliterated-$QWEN4_QUANT-00002-of-00002.gguf"
+  "$QWEN4_MMPROJ"
+  SHA256SUMS.txt
+)
+# 公開名を Qwen4 のものにしないのは、LiteLLM の SPARK_VLLM_MODEL を書き換えずに同じモデルとして扱わせるため
+QWEN4_SERVED_NAME="${QWEN4_SERVED_NAME:-Qwen3.8-Flash-Next-Uncensored-EXL3-3bpw}"
+QWEN4_MAX_MODEL_LEN="${QWEN4_MAX_MODEL_LEN:-1048576}"
+QWEN4_MAX_NUM_SEQS="${QWEN4_MAX_NUM_SEQS:-4}"
+
+# 1048576 と 8 を超える値を通さないのは、Qwen4 の学習時の位置数と Maya の --parallel の受け付ける数がそこまでのため
+if ! [[ "$QWEN4_MAX_MODEL_LEN" =~ ^[0-9]+$ ]] || [ "$QWEN4_MAX_MODEL_LEN" -lt 8192 ] || [ "$QWEN4_MAX_MODEL_LEN" -gt 1048576 ]; then
+  echo "QWEN4_MAX_MODEL_LEN must be 8192..1048576 (got '$QWEN4_MAX_MODEL_LEN')" >&2
+  exit 1
+fi
+if ! [[ "$QWEN4_MAX_NUM_SEQS" =~ ^[1-8]$ ]]; then
+  echo "QWEN4_MAX_NUM_SEQS must be 1..8 (got '$QWEN4_MAX_NUM_SEQS')" >&2
+  exit 1
+fi
+# 並列時の既定を mtp にしないのは、Maya の qwen4moe が 2 件以上を同時に処理するときは下書きを作らないため
+QWEN4_DRAFTING="${QWEN4_DRAFTING:-$([ "$QWEN4_MAX_NUM_SEQS" -gt 1 ] && echo off || echo mtp)}"
+case "$QWEN4_DRAFTING" in
+  mtp | measure | off) ;;
+  *)
+    echo "QWEN4_DRAFTING must be mtp, measure or off (got '$QWEN4_DRAFTING')" >&2
+    exit 1
+    ;;
+esac
+if [ "$QWEN4_MAX_NUM_SEQS" -gt 1 ] && [ "$QWEN4_DRAFTING" != off ]; then
+  echo "QWEN4_DRAFTING=$QWEN4_DRAFTING needs QWEN4_MAX_NUM_SEQS=1 (got $QWEN4_MAX_NUM_SEQS)" >&2
+  exit 1
+fi
+# ID を Maya とモデルの版だけにしないのは、Maya が文脈長などを起動時でなくセットアップ時に設定ファイルへ書き込むため
+QWEN4_SETUP_ID="maya@$QWEN4_MAYA_REV model=$QWEN4_MODEL_ID@$QWEN4_MODEL_REVISION/$QWEN4_QUANT ctx=$QWEN4_MAX_MODEL_LEN seqs=$QWEN4_MAX_NUM_SEQS drafting=$QWEN4_DRAFTING name=$QWEN4_SERVED_NAME"
+
+setup() {
+  local maya="$QWEN4_MAYA_DIR" link="$QWEN4_QUANT_DIR/$QWEN4_MMPROJ" prev="" backends
+
+  echo "== $engine 1/4 model: $QWEN4_MODEL_ID $QWEN4_QUANT -> $QWEN4_MODEL_DIR (resumable)"
+  download_model "$QWEN4_MODEL_ID" "$QWEN4_MODEL_REVISION" "$QWEN4_MODEL_DIR" 64 "${QWEN4_FILES[@]}"
+  # リンクを省かないのは、Maya が自前 GGUF の mmproj をシャードと同じフォルダからしか探さないため
+  [ -e "$link" ] || ln -sfn "../$QWEN4_MMPROJ" "$link"
+
+  echo "== $engine 2/4 Project Maya source: $QWEN4_MAYA_REPO @ $QWEN4_MAYA_REV"
+  [ -d "$maya/.git" ] || git clone --quiet --filter=blob:none --no-checkout "$QWEN4_MAYA_REPO" "$maya"
+  # HEAD だけで判断しないのは、--no-checkout の clone 直後は HEAD が既定ブランチを指したまま作業ツリーが空のため
+  if [ "$(git -C "$maya" rev-parse --verify --quiet HEAD || true)" != "$QWEN4_MAYA_REV" ] || [ ! -f "$maya/maya.sh" ]; then
+    git -C "$maya" cat-file -e "$QWEN4_MAYA_REV^{commit}" 2>/dev/null \
+      || git -C "$maya" fetch --quiet --filter=blob:none origin "$QWEN4_MAYA_REV"
+    git -C "$maya" checkout --quiet --force --detach "$QWEN4_MAYA_REV"
+  fi
+
+  echo "== $engine 3/4 Project Maya setup: maya-qwen4moe build, tokenizer, config ($QWEN4_SETUP_ID)"
+  [ -f "$QWEN4_STAMP" ] && prev=$(cat "$QWEN4_STAMP")
+  if [ "$prev" = "$QWEN4_SETUP_ID" ] && [ -x "$QWEN4_ENGINE" ] && [ -f "$QWEN4_MAYA_CONFIG" ]; then
+    echo "already set up"
+  else
+    rm -f "$QWEN4_STAMP"
+    # 並列数を絞るだけで済ませないのは、Maya が nvcc のジョブ数を総メモリから決め、外から指定できないため
+    if [ ! -x "$QWEN4_ENGINE" ] || [ "${prev%% *}" != "maya@$QWEN4_MAYA_REV" ]; then
+      stop_for_build
+    fi
+    env PATH="$CUDA_HOME/bin:$PATH" "$maya/maya.sh" --setup --yes --plain --no-start \
+      --model qwen4 --model-dir "$QWEN4_QUANT_DIR" --qwen4moe-mtp builtin --drafting "$QWEN4_DRAFTING" \
+      --context "$QWEN4_MAX_MODEL_LEN" --ablation off --gpu 0 --host 127.0.0.1 --port 8001 \
+      --models-dir "$(dirname "$QWEN4_MODEL_DIR")"
+    [ -f "$QWEN4_MAYA_CONFIG" ] || { echo "$engine: Maya wrote no $QWEN4_MAYA_CONFIG" >&2; exit 1; }
+    # model_name を CLI で渡さないのは、Maya にその指定先が無いため (再セットアップでも Maya はこの値を保つ)
+    # --parallel を maya.sh --setup に渡さないのは、qwen4moe のセットアップがそれを設定ファイルへ書かないため
+    "$maya/.venv/bin/python" -I - "$QWEN4_MAYA_CONFIG" "$QWEN4_SERVED_NAME" "$QWEN4_MAX_NUM_SEQS" <<'PY'
+import json, sys
+from pathlib import Path
+
+path, name, seqs = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+cfg = json.loads(path.read_text(encoding="utf-8-sig"))
+args = cfg["args"]
+while "--parallel" in args:
+    i = args.index("--parallel")
+    del args[i:i + 2]
+if seqs > 1:
+    args += ["--parallel", str(seqs)]
+cfg["model_name"] = name
+cfg["web_ui"] = False
+path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+print("model_name:", cfg["model_name"], "| args:", " ".join(map(str, cfg["args"])))
+PY
+  fi
+
+  echo "== $engine 4/4 engine check"
+  backends=$("$QWEN4_ENGINE" --backends)
+  echo "maya-qwen4moe backends: $backends"
+  case " $backends " in
+    *" cuda "*) ;;
+    *) echo "$engine: $QWEN4_ENGINE was built without CUDA; see $maya/build-engine.log" >&2; exit 1 ;;
+  esac
+  printf '%s' "$QWEN4_SETUP_ID" > "$QWEN4_STAMP"
+}
+
+run() {
+  if [ ! -f "$QWEN4_STAMP" ] || [ "$(cat "$QWEN4_STAMP")" != "$QWEN4_SETUP_ID" ]; then
+    not_ready "Project Maya not set up for: $QWEN4_SETUP_ID"
+  fi
+  [ -x "$QWEN4_ENGINE" ] || not_ready "engine missing at $QWEN4_ENGINE"
+  # --api-key で渡さないのは、ps でキーが見えてしまうため
+  MAYA_API_KEY=$("$here/bin/_secret" vllm.key)
+  export MAYA_API_KEY
+  export LD_LIBRARY_PATH="$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  export PATH="$CUDA_HOME/bin:$PATH"
+  set_defaults MAYA_WEB_UI=0
+  # モデルのページキャッシュを残したまま起動しないのは、Spark の CUDA がそれを使用中と数え、Maya が GPU に置くエキスパートを減らすため
+  find "$QWEN4_MODEL_DIR" "$HOME/models" -type f \( -name '*.gguf' -o -name '*.safetensors' \) \
+    -exec dd if={} iflag=nocache count=0 status=none \; 2>/dev/null || true
+  echo "$engine: model=$QWEN4_MODEL_ID/$QWEN4_QUANT served_name=$QWEN4_SERVED_NAME" \
+    "max_context=$QWEN4_MAX_MODEL_LEN max_num_seqs=$QWEN4_MAX_NUM_SEQS drafting=$QWEN4_DRAFTING" \
+    "engine_log=${QWEN4_MAYA_CONFIG%.json}.log ${effective[*]}"
+  exec "$QWEN4_MAYA_DIR/maya.sh" --config "$QWEN4_MAYA_CONFIG" --plain --host 127.0.0.1 --port 8001
+}
+
+case "${1:-run}" in
+  id) printf '%s\n' "$QWEN4_SETUP_ID" ;;
+  setup) setup ;;
+  run) run ;;
+  *) echo "usage: $0 [run|setup|id]" >&2; exit 2 ;;
+esac

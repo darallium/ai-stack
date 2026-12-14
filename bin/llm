@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+here=$(cd "$(dirname "$0")/.." && pwd)
+cd "$HOME"
+engine="llm"
+
+# shellcheck source=bin/_llm_env
+. "$here/bin/_llm_env"
+
+if ! is_spark; then
+  echo "llm: DGX Spark (aarch64 / GB10) required; not starting on this host" >&2
+  exit 0
+fi
+# 旧ユニットが動いている間に起動しないのは、同じポートと統合メモリを奪い合うため
+if systemctl --user is-active --quiet "$LLM_LEGACY_UNIT"; then
+  not_ready "$LLM_LEGACY_UNIT (the old name of this service) is still running"
+fi
+select_engine
+id=$("$here/bin/$LLM_ENGINE" id)
+mkdir -p "$data_dir"
+printf '%s %s\n' "$LLM_ENGINE" "$id" > "$LLM_RUNNING"
+exec "$here/bin/$LLM_ENGINE" run

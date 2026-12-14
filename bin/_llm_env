@@ -1,0 +1,117 @@
+# shellcheck shell=bash disable=SC2034,SC2154
+# SC2034 と SC2154 を抑止するのは、ここで定義する変数を source する側が使い、here と engine は source する側が定義するため
+cfg_dir="${XDG_CONFIG_HOME:-$HOME/.config}/ai-stack"
+data_dir="${XDG_DATA_HOME:-$HOME/.local/share}/ai-stack"
+mise="$HOME/.local/bin/mise"
+
+# 旧名の vllm.env を読むのをやめないのは、llm.env へ改名していないホストの設定もそのまま効かせるため
+for env_file in vllm.env llm.env; do
+  if [ -f "$cfg_dir/$env_file" ]; then
+    set -a
+    # shellcheck source=/dev/null
+    . "$cfg_dir/$env_file"
+    set +a
+  fi
+done
+
+if [ -z "${HF_TOKEN:-}" ] && [ -s "$cfg_dir/hf.token" ]; then
+  HF_TOKEN=$(cat "$cfg_dir/hf.token")
+  export HF_TOKEN
+fi
+
+export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
+
+LLM_UNIT=dev.mise.llm
+LLM_LEGACY_UNIT=dev.mise.vllm
+LLM_RUNNING="$data_dir/llm.running"
+LLM_ENGINES="vllm-glm vllm-qwen3.8-flash-next maya-qwen4"
+
+is_spark() {
+  [ "$(uname -m)" = aarch64 ] \
+    && nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | grep -qi 'GB10'
+}
+
+select_engine() {
+  if [ -z "${LLM_ENGINE:-}" ]; then
+    # mise -C を使わないのは、-C 先の .miserc.local.toml を mise が読まないため
+    LLM_ENGINE=$(cd "$here" && "$mise" exec -- printenv LLM_ENGINE 2>/dev/null || true)
+  fi
+  # 未選択で止めないのは、.miserc.local.toml にモデルを書いていない Spark でも Qwen4 をそのまま動かすため
+  LLM_ENGINE="${LLM_ENGINE:-maya-qwen4}"
+  case " $LLM_ENGINES " in
+    *" $LLM_ENGINE "*) ;;
+    *)
+      echo "LLM_ENGINE must be one of: $LLM_ENGINES (got '$LLM_ENGINE')" >&2
+      return 1
+      ;;
+  esac
+}
+
+# 対象外ホストや未セットアップで失敗 (非 0) にしないのは、systemd に再起動を繰り返させないため
+not_ready() {
+  echo "$engine: $1; run: mise run llm:setup" >&2
+  exit 0
+}
+
+effective=()
+set_defaults() {
+  local kv name
+  for kv in "$@"; do
+    name=${kv%%=*}
+    [[ -v $name ]] || export "${kv?}"
+    export "${name?}"
+    effective+=("$name=${!name}")
+  done
+}
+
+stop_for_build() {
+  local unit
+  for unit in "$LLM_UNIT" "$LLM_LEGACY_UNIT"; do
+    if systemctl --user is-active --quiet "$unit"; then
+      echo "NOTE: stopping $unit so the build gets the unified memory it holds (mise run llm:setup starts it again)"
+      systemctl --user stop "$unit"
+    fi
+  done
+}
+
+llm_running() {
+  systemctl --user is-active --quiet "$LLM_UNIT" || systemctl --user is-active --quiet "$LLM_LEGACY_UNIT"
+}
+
+all_present() {
+  local dir=$1 f
+  shift
+  for f in "$@"; do
+    [ -e "$dir/$f" ] || return 1
+  done
+}
+
+download_model() {
+  local id=$1 rev=$2 dir=$3 need_gib=$4 avail
+  shift 4
+  # REVISION だけで判断しないのは、同じリビジョンから別の量子化のファイルを後から取得することがあるため
+  if [ -f "$dir/REVISION" ] && [ "$(cut -d' ' -f1 "$dir/REVISION")" = "$rev" ] && all_present "$dir" "$@"; then
+    echo "already downloaded: $id @ $rev"
+    return 0
+  fi
+  mkdir -p "$dir"
+  avail=$(df -BG --output=avail "$dir" | tail -1 | tr -dc 0-9)
+  if [ "$avail" -lt "$need_gib" ]; then
+    echo "WARN: only ${avail} GiB free on $(df --output=target "$dir" | tail -1); $id needs about $need_gib GiB" >&2
+  fi
+  "$mise" -C "$here" exec -- \
+    uvx --from 'huggingface_hub==2.5.0' hf download "$id" "$@" --revision "$rev" --local-dir "$dir"
+  if find "$dir" -type f \( -name '*.incomplete' -o -name '*.part' \) -print -quit | grep -q .; then
+    echo "$engine: incomplete download artifacts remain in $dir; rerun" >&2
+    exit 1
+  fi
+  if [ -f "$dir/SHA256SUMS.txt" ]; then
+    echo "verifying the downloaded files against SHA256SUMS.txt"
+    # 一覧の全ファイルを検証しないのは、取得しない他の量子化のファイルも一覧に載っているため
+    if ! (cd "$dir" && sha256sum --check --ignore-missing --quiet SHA256SUMS.txt); then
+      echo "$engine: sha256 mismatch in $dir (above); delete the listed file and rerun" >&2
+      exit 1
+    fi
+  fi
+  printf '%s  %s\n' "$rev" "$id" > "$dir/REVISION"
+}
