@@ -12,7 +12,6 @@ export SPARK_VLLM_API_BASE="$("$mise_bin" -E vlm vars ai_stack_spark_vllm_api_ba
 export SPARK_VLLM_MODEL="$("$mise_bin" -E vlm vars ai_stack_spark_vllm_model)"
 export LITELLM_MODEL_ALIAS="$("$mise_bin" -E vlm vars ai_stack_litellm_model_alias)"
 case "$SPARK_VLLM_API_BASE" in https://*/internal-vllm) ;; *) echo 'litellm-configure: Spark URL must be HTTPS and end in /internal-vllm' >&2; exit 1 ;; esac
-[ -n "$SPARK_VLLM_MODEL" ] || { echo 'litellm-configure: model name is empty' >&2; exit 1; }
 case "$LITELLM_MODEL_ALIAS" in glm|qwen) ;; *) echo 'litellm-configure: alias must be glm or qwen' >&2; exit 1 ;; esac
 mkdir -p "$cfg_dir"
 chmod 700 "$cfg_dir"

@@ -8,7 +8,7 @@ prompt = "Spark LLM API HTTPS base URL ending in /internal-vllm"
 
 [vars.ai_stack_spark_vllm_model]
 default = ""
-prompt = "Spark LLM API model name (its served name)"
+prompt = "Spark LLM API model name used when Spark is unreachable as LiteLLM starts (may be empty)"
 
 [vars.ai_stack_litellm_model_alias]
 default = ""

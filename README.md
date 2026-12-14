@@ -108,7 +108,7 @@ journalctl --user -u dev.mise.llm -f
 
 `mise run llm:setup` は、選択したモデルに必要なファイルを取得します。必要に応じてランタイムもビルドします。準備後は、停止中のサービスを起動します。稼働中のモデルや設定が変わった場合はサービスを再起動します。切り替え後も各モデルのファイルとランタイムはディスクに残ります。
 
-GLM と Qwen を切り替えると、`/v1/models` の公開名が変わります。Open WebUI のチャット画面でもモデルを選び直してください。`qwen4` と `qwen3.8-flash-next` の公開名は共通で、`Qwen3.8-Flash-Next-Uncensored-EXL3-3bpw` です。
+各モデルは `/v1/models` に自身の公開名を返します。`qwen4` の公開名は `Qwen4-35B-A3B-abliterated-<QWEN4_QUANT>` で、既定では `Qwen4-35B-A3B-abliterated-UD-Q8_K_XL` です。`qwen3.8-flash-next` は `Qwen3.8-Flash-Next-Uncensored-EXL3-3bpw`、`glm` は `GLM-5.3-Flash-Uncensored-EXL3-2.51bpw` を返します。LiteLLM はこれらの公開名を `qwen` または `glm` のエイリアスで公開します。LiteLLM 経由の Open WebUI では、GLM と Qwen を切り替えたときだけチャット画面でモデルを選び直してください。LLM API に直接接続する構成では公開名がそのまま見えるため、切り替えのたびに選び直します。
 
 ### モデルの詳細設定
 
@@ -194,7 +194,7 @@ LiteLLM と PostgreSQL は VLM ホストで動かします。DB の URL、パス
 
    Spark の Caddy を再起動して `/internal-vllm/v1/*` を有効にします。`https://<Spark の IP>:8443/internal-vllm/v1/models` が VLM ホストからだけ使えることを確認してください。
 
-3. VLM ホストで `mise -E vlm run litellm:configure` を実行します。接続先には `https://<Spark の IP>:8443/internal-vllm` を指定します。起動中のモデルの公開名と、LiteLLM で使うエイリアス（`glm` または `qwen`）も入力します。設定先は `~/.config/ai-stack/litellm.env` です。以下は GLM を使う場合の設定例です。
+3. VLM ホストで `mise -E vlm run litellm:configure` を実行します。接続先には `https://<Spark の IP>:8443/internal-vllm` を指定します。LiteLLM で使うエイリアス（`glm` または `qwen`）も入力します。設定先は `~/.config/ai-stack/litellm.env` です。LiteLLM は起動時に Spark の `/v1/models` から稼働中のモデルの公開名を取得し、エイリアスに対応付けます。入力するモデル名は、LiteLLM の起動時に Spark へ接続できなかった場合に使う予備で、空欄でも構いません。以下は GLM を使う場合の設定例です。
 
    ```dotenv
    SPARK_VLLM_API_BASE=https://<Spark の IP>:8443/internal-vllm
@@ -223,7 +223,7 @@ claude
 
 Open WebUI は利用者全員で `open-webui.key` を共有します。LiteLLM の集計では、Open WebUI からの利用はこのキーにまとまります。管理画面に接続設定を保存している場合は、接続先を `http://127.0.0.1:4002/v1`、キーを `open-webui.key` の値に更新してください。モデルには、Spark で稼働中のモデルに対応する `glm` または `qwen` を指定します。
 
-Spark で GLM と Qwen を切り替えた場合は、VLM ホストの `litellm.env` で `SPARK_VLLM_MODEL` と `LITELLM_MODEL_ALIAS` を更新します。続けて VLM ホストで `systemctl --user restart dev.mise.litellm` を実行します。`qwen4` と `qwen3.8-flash-next` は同じ公開名を使うため、LiteLLM の設定を共用できます。
+Spark でモデルを切り替えた場合は、VLM ホストで `systemctl --user restart dev.mise.litellm` を実行します。LiteLLM は再起動時に新しい公開名を取得します。`qwen4` と `qwen3.8-flash-next` の切り替えや `QWEN4_QUANT` の変更でも公開名が変わるため、再起動が必要です。GLM と Qwen を切り替えた場合は、再起動の前に VLM ホストの `litellm.env` で `LITELLM_MODEL_ALIAS` も更新します。
 
 ### 推論の深さ
 
