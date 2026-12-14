@@ -42,7 +42,8 @@ fi
 # 公開名を Qwen4 のものにしないのは、LiteLLM の SPARK_VLLM_MODEL を書き換えずに同じモデルとして扱わせるため
 QWEN4_SERVED_NAME="${QWEN4_SERVED_NAME:-Qwen3.8-Flash-Next-Uncensored-EXL3-3bpw}"
 QWEN4_MAX_MODEL_LEN="${QWEN4_MAX_MODEL_LEN:-1048576}"
-QWEN4_MAX_NUM_SEQS="${QWEN4_MAX_NUM_SEQS:-4}"
+# BF16 で 4 にしないのは、1M 文脈 4 本分の KV と BF16 の重みが統合メモリに収まらず、エキスパートの 3 割を SSD から読むとプロンプトの読み込みが Q8 の 1/30 まで落ちたため
+QWEN4_MAX_NUM_SEQS="${QWEN4_MAX_NUM_SEQS:-$([ "$QWEN4_QUANT" = BF16 ] && echo 2 || echo 4)}"
 
 # 1048576 と 8 を超える値を通さないのは、Qwen4 の学習時の位置数と Maya の --parallel の受け付ける数がそこまでのため
 if ! [[ "$QWEN4_MAX_MODEL_LEN" =~ ^[0-9]+$ ]] || [ "$QWEN4_MAX_MODEL_LEN" -lt 8192 ] || [ "$QWEN4_MAX_MODEL_LEN" -gt 1048576 ]; then
