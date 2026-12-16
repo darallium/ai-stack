@@ -39,6 +39,12 @@ port = 8443
 protocol = "tcp"
 action = "allow"
 
+[[bootstrap.linux.firewall.rules]]
+name = "spark-caddy-litellm"
+port = 8444
+protocol = "tcp"
+action = "allow"
+
 [bootstrap.services.searxng]
 scope = "user"
 description = "SearXNG metasearch (127.0.0.1:8888)"

@@ -15,3 +15,14 @@
 		respond 404
 	}
 }
+
+# 管理画面は /ui だけでは動かない。画面が /key/list などルート直下の管理 API も呼ぶため、
+# パスを絞らずに LiteLLM へ全て転送する。
+# Spark が Host を維持したまま転送するため、サイトのアドレスを IP 固定にせず bind で待ち受け先を絞る。
+:4003 {
+	bind {$VLM_GATEWAY_IP}
+	tls {$VLM_GATEWAY_CERT} {$VLM_GATEWAY_KEY}
+	reverse_proxy 127.0.0.1:4000 {
+		flush_interval -1
+	}
+}

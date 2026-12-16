@@ -40,6 +40,21 @@
 	}
 }
 
+# 管理画面と LiteLLM の全 API 用。:8443 に載せないのは、管理 API のパスが Open WebUI のパスと衝突するため。
+:8444 {
+	tls internal {
+		on_demand
+	}
+	# Host を上流のアドレスに書き換えると、LiteLLM のリダイレクトが VLM ホストの URL を指してしまう。
+	reverse_proxy https://{$VLM_GATEWAY_IP}:4003 {
+		header_up Host {hostport}
+		transport http {
+			tls_trust_pool file {$GATEWAY_CA_CERT}
+		}
+		flush_interval -1
+	}
+}
+
 http://127.0.0.1:4002 {
 	@llm_api path /v1/models /v1/chat/completions /v1/completions /v1/responses /v1/responses/* /v1/embeddings
 	handle @llm_api {
