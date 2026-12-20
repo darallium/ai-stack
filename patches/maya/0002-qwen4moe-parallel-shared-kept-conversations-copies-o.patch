@@ -1,0 +1,3095 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ai-stack <ai-stack@localhost>
+Date: Sun, 20 Dec 2026 15:58:13 +0900
+Subject: [PATCH 2/2] qwen4moe --parallel: shared kept conversations, copies of
+ a running state, a disk tier
+
+Kept conversations were per conversation state and slot_for ignored them: a
+request whose conversation had been set aside by another state, or whose state
+was busy (a concurrent request, a cancel and resend whose STOP had not been
+seen yet), read its prompt again from the root.
+
+- MAYA_Q4_SHARED_KEEP=1: one convo_pool for every state; the request takes the
+  free state that goes furthest, or the cheapest free one when a kept
+  conversation goes further. STOPs that came before it are reaped first.
+- MAYA_Q4_SLOT_COPY=1 (MAYA_Q4_SLOT_COPY_MIN): a request starts from a copy of
+  a running conversation's state (seq_copy, cut back to a restore point).
+- MAYA_Q4_SLOT_DIR (MAYA_Q4_SLOT_DIR_MIB, MAYA_Q4_SLOT_DIR_MIN): what RAM gives
+  up goes to one file per conversation, written by a thread of its own; read
+  back when a prompt goes strictly further into it; scanned at start.
+- The serve log line ends with "; reused from live|kept|disk|copy|none".
+- crc32_of: slicing by eight (the same values).
+---
+ docs/qwen4moe/PROTOCOL.md     |    2 +-
+ docs/qwen4moe/STATE.md        |   18 +
+ docs/qwen4moe/SWITCHES.md     |    6 +
+ src/qwen4moe/q4_convo.cpp     | 1903 +++++++++++++++++++++++++--------
+ src/qwen4moe/q4_convo.h       |   59 +
+ src/qwen4moe/q4_main.cpp      |   34 +-
+ src/qwen4moe/q4_serve.cpp     |  138 ++-
+ src/qwen4moe/q4_serve.h       |    9 +
+ tests/qwen4moe/test_convo.cpp |  362 ++++++-
+ tests/qwen4moe/test_serve.cpp |  116 ++
+ 10 files changed, 2175 insertions(+), 472 deletions(-)
+
+diff --git a/docs/qwen4moe/PROTOCOL.md b/docs/qwen4moe/PROTOCOL.md
+index 4881c11..9734cfe 100644
+--- a/docs/qwen4moe/PROTOCOL.md
++++ b/docs/qwen4moe/PROTOCOL.md
+@@ -921,7 +921,7 @@ the turn token itself.
+ | `maya-qwen4moe: end ids <id> <text>, ... (llama.cpp's end-of-generation set ...; Maya's server stops on <|im_end|> and <|endoftext|> only, ...)` | start: the end set (4.4); `end ids <ids> (--eos)` with `--eos` |
+ | `drafting: <choice> - <why>` | start |
+ | `maya-qwen4moe: session is up (serve, context <n>)` | right before READY |
+-| `qwen4moe serve: prompt <n> tokens (<r> reused) in <ms> ms, <x> tok/s; decode <g> tokens in <ms> ms, <y> tok/s; <finish>` | each request, before its DONE |
++| `qwen4moe serve: prompt <n> tokens (<r> reused) in <ms> ms, <x> tok/s; decode <g> tokens in <ms> ms, <y> tok/s; <finish>; reused from <src>` | each request, before its DONE; src: `live` (the state it ran on), `kept` (a kept conversation in RAM), `disk` (MAYA_Q4_SLOT_DIR), `copy` (MAYA_Q4_SLOT_COPY), `none` |
+ | `maya-qwen4moe: WARNING - <text>` | something the user should act on |
+ | `maya-qwen4moe: error: <text>` | a failure (also the last line of a start that fails; `<file> is Qwen3.8-Flash-Next, not Qwen4 (no Qwen4 signal: ...)` for a Qwen3.8 file, exit code 2) |
+ | `maya-qwen4moe: the protocol output closed; ending` | stdout closed under the engine: exit code 1 (1.6) |
+diff --git a/docs/qwen4moe/STATE.md b/docs/qwen4moe/STATE.md
+index ea50265..e362791 100644
+--- a/docs/qwen4moe/STATE.md
++++ b/docs/qwen4moe/STATE.md
+@@ -130,3 +130,21 @@ version, header CRC or key refuses the whole file; a record whose length runs pa
+ ones before it are kept); a record whose CRC, layout, history length or point positions fail, or whose state or
+ points the backend refuses (`seq_read`, `rp_read`), is skipped alone. Nothing of a refused record is used: the
+ prompt that would have continued it reads from 0.
++
++### 4.1 The disk tier (MAYA_Q4_SLOT_DIR)
++
++With MAYA_Q4_SLOT_DIR set, each kept conversation that RAM gives up (MAYA_Q4_SLOT_CAP, MAYA_Q4_SLOT_MIB) and holds
++MAYA_Q4_SLOT_DIR_MIN tokens or more goes to a file of its own in that folder, written by a thread of its own while
++the conversations go on; at QUIT every kept conversation and every live one goes there, and MAYA_Q4_SLOT_FILE is not
++written. Each file is this section's layout with one record (records = 1), named
++`<FNV-1a 64 of its history, 16 hex digits>-<history length>-<a number>.q4conv`, written to `<name>.tmp` and renamed.
++A file whose history is a prefix of a newer one's is removed (the newer goes on from it). The files hold at most
++MAYA_Q4_SLOT_DIR_MIB together: past it, the least recently used are removed.
++
++At the start the folder is scanned: `*.q4conv.tmp` files are removed; for each `.q4conv` file only the header and
++the history are read (the state is not), and a file of another key or with a damaged header or record length is left
++alone and not used. A prompt goes on from a file when it goes strictly further into it than the live state and the
++kept conversations in RAM; the file is then read whole, its CRC checked and its history compared with what the scan
++read. The file stays (another prompt may go on from the same point); the conversation, written again when RAM gives
++it up or at QUIT, replaces it then if it went on. A file that fails any of these is removed and the prompt reads
++from 0.
+diff --git a/docs/qwen4moe/SWITCHES.md b/docs/qwen4moe/SWITCHES.md
+index 042534f..d87d7e3 100644
+--- a/docs/qwen4moe/SWITCHES.md
++++ b/docs/qwen4moe/SWITCHES.md
+@@ -80,9 +80,15 @@ Described with the protocol they belong to: [PROTOCOL.md](PROTOCOL.md), 1.2 and
+ | `MAYA_Q4_SLOT_MIB` | `0` (no limit) | The RAM they hold |
+ | `MAYA_Q4_SLOT_FILE` | `<model file>.q4slots` | Where they are kept at the end |
+ | `MAYA_Q4_SLOT_FILE_MIB` | `16384` | That file's cap |
++| `MAYA_Q4_SLOT_DIR` | unset | A folder: kept conversations that RAM gives up go to a file each there, and at the end all of them (STATE.md 4.1; MAYA_Q4_SLOT_FILE is then not written) |
++| `MAYA_Q4_SLOT_DIR_MIB` | `65536` | That folder's cap; past it the least recently used files are removed |
++| `MAYA_Q4_SLOT_DIR_MIN` | `16384` | The shortest conversation written there, in tokens (shorter ones are given up, as without the folder) |
+ | `MAYA_Q4_WATCHDOG_S` | `1800` | Seconds a request may write nothing; `0`: off |
+ | `MAYA_Q4_DECODE_SHARE` | `0` (0..90) | `--parallel`: while prompts are read, the percent of each turn's time the running conversations decode in, in batched steps one after another (at least one a turn). `0`: one batched step a turn, so a conversation writes one token per prompt chunk read beside it. The tokens written are the same either way; prompts take longer to read when others decode |
+ | `MAYA_Q4_PREFILL_ORDER` | `all` | `--parallel`: `all` reads a chunk of every prompt in flight each turn; `shortest` reads one prompt's chunk a turn, the one with the fewest inputs left (every turn a prompt waits counts as a chunk read, so a long one is not passed over for ever). The chunks are the same either way |
++| `MAYA_Q4_SHARED_KEEP` | `0` | `--parallel`: `1`: one pool of kept conversations for every conversation state: one set aside by any is taken back by any, MAYA_Q4_SLOT_CAP and MAYA_Q4_SLOT_MIB count them all, and MAYA_Q4_SLOT_FILE (or MAYA_Q4_SLOT_DIR) holds them all and every live one. A request takes the free state that goes furthest into its prompt, or, when a kept one goes further, the free state worth least (empty, else the least recently used), and a STOP that came before it ends its conversation first |
++| `MAYA_Q4_SLOT_COPY` | `0` | `--parallel`: `1`: when a running conversation's state goes MAYA_Q4_SLOT_COPY_MIN tokens further into a request's prompt than any free or kept one, the request starts from a copy of that state (cut back to a restore point when the prompt leaves it inside its history); the running one is untouched. A request with pictures never does |
++| `MAYA_Q4_SLOT_COPY_MIN` | `8192` | The tokens a copy must win by |
+ | `MAYA_Q4_DRAFT_IDS` | written by the server | The requests `--drafting auto` measures on |
+ | `MAYA_Q4_NO_REUSE` | `0` | `1`: every prompt is read from the start (cold measurements) |
+ 
+diff --git a/src/qwen4moe/q4_convo.cpp b/src/qwen4moe/q4_convo.cpp
+index b821fe7..9cee9e6 100644
+--- a/src/qwen4moe/q4_convo.cpp
++++ b/src/qwen4moe/q4_convo.cpp
+@@ -5,15 +5,27 @@
+ #include "q4_convo.h"
+ 
+ #include <algorithm>
++#include <chrono>
++#include <condition_variable>
+ #include <cstdarg>
+ #include <cstdio>
+ #include <cstring>
++#include <deque>
+ #include <exception>
+ #include <filesystem>
+ #include <fstream>
++#include <memory>
++#include <mutex>
++#include <set>
+ #include <system_error>
++#include <thread>
+ #include <utility>
+ 
++#if defined(__linux__)
++#include <fcntl.h>
++#include <unistd.h>
++#endif
++
+ namespace q4 {
+ 
+ namespace {
+@@ -27,104 +39,1283 @@ std::string fmt(const char * f, ...) {
+     return n < 0 ? std::string() : std::string(b, (size_t) std::min<int>(n, (int) sizeof b - 1));
+ }
+ 
+-double mib(uint64_t b) {
+-    return (double) b / (1024.0 * 1024.0);
+-}
++double mib(uint64_t b) {
++    return (double) b / (1024.0 * 1024.0);
++}
++
++const char     FILE_MAGIC[4] = {'Q', '4', 'C', 'V'};
++const uint32_t FILE_VERSION  = 1;
++
++// --- little-endian bytes ---------------------------------------------------------------------------------------
++void put_u8(std::vector<uint8_t> & o, uint8_t v) {
++    o.push_back(v);
++}
++
++void put_u32(std::vector<uint8_t> & o, uint32_t v) {
++    for (int i = 0; i < 4; ++i) {
++        o.push_back((uint8_t) (v >> (8 * i)));
++    }
++}
++
++void put_u64(std::vector<uint8_t> & o, uint64_t v) {
++    for (int i = 0; i < 8; ++i) {
++        o.push_back((uint8_t) (v >> (8 * i)));
++    }
++}
++
++void put_bytes(std::vector<uint8_t> & o, const std::vector<uint8_t> & b) {
++    put_u64(o, (uint64_t) b.size());
++    o.insert(o.end(), b.begin(), b.end());
++}
++
++// A reader that checks every length against the bytes left before it uses it.
++struct reader {
++    const uint8_t * p;
++    size_t          left;
++
++    void need(uint64_t n) const {
++        if (n > (uint64_t) left) {
++            throw error("cut short");
++        }
++    }
++    uint8_t u8() {
++        need(1);
++        const uint8_t v = p[0];
++        ++p;
++        --left;
++        return v;
++    }
++    uint32_t u32() {
++        need(4);
++        uint32_t v = 0;
++        for (int i = 0; i < 4; ++i) {
++            v |= (uint32_t) p[i] << (8 * i);
++        }
++        p += 4;
++        left -= 4;
++        return v;
++    }
++    uint64_t u64() {
++        need(8);
++        uint64_t v = 0;
++        for (int i = 0; i < 8; ++i) {
++            v |= (uint64_t) p[i] << (8 * i);
++        }
++        p += 8;
++        left -= 8;
++        return v;
++    }
++    // n bytes in place
++    const uint8_t * take(uint64_t n) {
++        need(n);
++        const uint8_t * at = p;
++        p += n;
++        left -= (size_t) n;
++        return at;
++    }
++};
++
++}  // namespace
++
++uint32_t crc32_of(const uint8_t * data, size_t n, uint32_t crc) {
++    // slicing by eight: the same values as one byte at a time, a few times faster (a conversation's state is GB)
++    static uint32_t t[8][256];
++    static bool     made = [] {
++        for (uint32_t i = 0; i < 256; ++i) {
++            uint32_t c = i;
++            for (int k = 0; k < 8; ++k) {
++                c = (c & 1u) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
++            }
++            t[0][i] = c;
++        }
++        for (uint32_t i = 0; i < 256; ++i) {
++            for (int s = 1; s < 8; ++s) {
++                t[s][i] = (t[s - 1][i] >> 8) ^ t[0][t[s - 1][i] & 0xFFu];
++            }
++        }
++        return true;
++    }();
++    (void) made;
++    crc = ~crc;
++    while (n >= 8) {
++        const uint32_t a = crc ^ ((uint32_t) data[0] | (uint32_t) data[1] << 8 | (uint32_t) data[2] << 16 |
++                                  (uint32_t) data[3] << 24);
++        const uint32_t b = (uint32_t) data[4] | (uint32_t) data[5] << 8 | (uint32_t) data[6] << 16 |
++                           (uint32_t) data[7] << 24;
++        crc = t[7][a & 0xFFu] ^ t[6][(a >> 8) & 0xFFu] ^ t[5][(a >> 16) & 0xFFu] ^ t[4][a >> 24] ^ t[3][b & 0xFFu] ^
++              t[2][(b >> 8) & 0xFFu] ^ t[1][(b >> 16) & 0xFFu] ^ t[0][b >> 24];
++        data += 8;
++        n -= 8;
++    }
++    for (size_t i = 0; i < n; ++i) {
++        crc = t[0][(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
++    }
++    return ~crc;
++}
++
++namespace {
++
++// --- a conversation set aside (STATE.md sections 2 and 3) ------------------------------------------------------------
++struct kept_point {
++    int64_t              pos  = 0;
++    bool                 root = false;
++    std::vector<uint8_t> bytes;
++};
++
++struct kept_conv {
++    std::vector<int32_t>    hist;
++    std::vector<uint8_t>    state;
++    std::vector<kept_point> pts;
++    uint64_t                used   = 0;
++    bool                    pinned = false;
++
++    uint64_t bytes() const {
++        uint64_t b = state.size() + hist.size() * sizeof(int32_t);
++        for (const kept_point & k : pts) {
++            b += k.bytes.size();
++        }
++        return b;
++    }
++    std::vector<int64_t> positions() const {
++        std::vector<int64_t> v;
++        for (const kept_point & p : pts) {
++            v.push_back(p.pos);
++        }
++        return v;
++    }
++};
++
++// the longest usable prefix of ids (shorter than ids) that a history and its points reach; *at_point: the position of
++// the point used (-1: the history goes on as it is)
++int64_t reach_of(const std::vector<int32_t> & hist, const std::vector<int64_t> & positions,
++                 const std::vector<int32_t> & ids, int64_t * at_point) {
++    const int64_t n   = (int64_t) ids.size();
++    const int64_t m   = std::min<int64_t>((int64_t) hist.size(), n);
++    int64_t       lcp = 0;
++    while (lcp < m && hist[(size_t) lcp] == ids[(size_t) lcp]) {
++        ++lcp;
++    }
++    *at_point = -1;
++    if (lcp == (int64_t) hist.size() && lcp < n) {
++        return lcp;
++    }
++    int64_t best = -1;
++    for (int64_t p : positions) {
++        if (p <= lcp && p < n && p > best) {
++            best = p;
++        }
++    }
++    if (best >= 0) {
++        *at_point = best;
++        return best;
++    }
++    return 0;
++}
++
++void put_conv(std::vector<uint8_t> & body, const kept_conv & c) {
++    put_u64(body, c.used);
++    put_u8(body, c.pinned ? 1 : 0);
++    put_u64(body, (uint64_t) c.hist.size());
++    for (int32_t t : c.hist) {
++        put_u32(body, (uint32_t) t);
++    }
++    put_bytes(body, c.state);
++    put_u32(body, (uint32_t) c.pts.size());
++    for (const kept_point & k : c.pts) {
++        put_u64(body, (uint64_t) k.pos);
++        put_u8(body, k.root ? 1 : 0);
++        put_bytes(body, k.bytes);
++    }
++}
++
++// the file's header (STATE.md section 4): the magic, the layout's version, the identity, the record count, its CRC-32
++std::vector<uint8_t> file_head(const std::string & key, uint32_t n_rec) {
++    std::vector<uint8_t> head;
++    head.insert(head.end(), FILE_MAGIC, FILE_MAGIC + 4);
++    put_u32(head, FILE_VERSION);
++    put_u32(head, (uint32_t) key.size());
++    head.insert(head.end(), key.begin(), key.end());
++    put_u32(head, n_rec);
++    put_u32(head, crc32_of(head.data(), head.size()));
++    return head;
++}
++
++// --- one conversation in a file of its own (the disk tier): the file's layout with one record -------------------
++// a path as UTF-8 text (u8string is std::string before C++20, std::u8string from it)
++std::string path_text(const std::filesystem::path & p) {
++    const auto s = p.u8string();
++    return std::string(s.begin(), s.end());
++}
++
++std::FILE * open_file(const std::filesystem::path & p, const char * mode) {
++#ifdef _WIN32
++    const std::wstring m(mode, mode + std::strlen(mode));
++    return _wfopen(p.c_str(), m.c_str());
++#else
++    return std::fopen(p.c_str(), mode);
++#endif
++}
++
++bool seek_by(std::FILE * f, uint64_t n) {
++#ifdef _WIN32
++    return _fseeki64(f, (__int64) n, SEEK_CUR) == 0;
++#else
++    return fseeko(f, (off_t) n, SEEK_CUR) == 0;
++#endif
++}
++
++// the page cache gives the file's pages up: the state was read into RAM, or is on the disk now (a GB10's page cache is
++// the memory the model and the cache live in)
++void forget_pages(std::FILE * f, bool written) {
++#if defined(__linux__)
++    const int fd = fileno(f);
++    if (written) {
++        (void) fdatasync(fd);
++    }
++    (void) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
++#else
++    (void) f;
++    (void) written;
++#endif
++}
++
++struct file_closer {
++    std::FILE * f;
++    ~file_closer() {
++        if (f) {
++            std::fclose(f);
++        }
++    }
++};
++
++// Writes c to path (under a temporary name, then renamed); the body's CRC-32 is taken over its parts, so the state
++// is not copied. false: not written (why says it), nothing left behind.
++bool write_conv_file(const std::filesystem::path & path, const std::string & key, const kept_conv & c,
++                     std::string & why) {
++    const std::vector<uint8_t> head = file_head(key, 1);
++    std::vector<uint8_t>       a;  // what comes before the state: when, the pin, the history, the state's length
++    put_u64(a, c.used);
++    put_u8(a, c.pinned ? 1 : 0);
++    put_u64(a, (uint64_t) c.hist.size());
++    for (int32_t t : c.hist) {
++        put_u32(a, (uint32_t) t);
++    }
++    put_u64(a, (uint64_t) c.state.size());
++    std::vector<uint8_t> b;  // what comes after it: the restore points
++    put_u32(b, (uint32_t) c.pts.size());
++    for (const kept_point & k : c.pts) {
++        put_u64(b, (uint64_t) k.pos);
++        put_u8(b, k.root ? 1 : 0);
++        put_bytes(b, k.bytes);
++    }
++    uint32_t crc = crc32_of(a.data(), a.size());
++    crc          = crc32_of(c.state.data(), c.state.size(), crc);
++    crc          = crc32_of(b.data(), b.size(), crc);
++    std::vector<uint8_t> r;
++    put_u64(r, (uint64_t) (a.size() + c.state.size() + b.size()));
++    put_u32(r, crc);
++
++    std::filesystem::path tmp = path;
++    tmp += ".tmp";
++    std::error_code ec;
++    bool            ok = false;
++    {
++        file_closer fc{open_file(tmp, "wb")};
++        if (fc.f == nullptr) {
++            why = "cannot create " + path_text(tmp);
++            return false;
++        }
++        auto put = [&](const void * p, size_t n) { return n == 0 || std::fwrite(p, 1, n, fc.f) == n; };
++        ok = put(head.data(), head.size()) && put(r.data(), r.size()) && put(a.data(), a.size()) &&
++             put(c.state.data(), c.state.size()) && put(b.data(), b.size()) && std::fflush(fc.f) == 0;
++        if (ok) {
++            forget_pages(fc.f, true);
++        }
++    }
++    if (!ok) {
++        std::filesystem::remove(tmp, ec);
++        why = "could not write " + path_text(tmp) + " (the disk is full?)";
++        return false;
++    }
++    std::filesystem::rename(tmp, path, ec);
++    if (ec) {
++        std::error_code ec2;
++        std::filesystem::remove(tmp, ec2);
++        why = "could not rename " + path_text(tmp) + ": " + ec.message();
++        return false;
++    }
++    return true;
++}
++
++// A file read in parts, every length checked against what is left of the record before it is used, the CRC-32 taken
++// over what was read.
++struct file_part_reader {
++    std::FILE * f;
++    uint64_t    left = 0;  // of the record
++    uint32_t    crc  = 0;
++    bool        sum  = true;
++
++    void read(void * p, uint64_t n) {
++        if (n > left) {
++            throw error("cut short (a length past its record)");
++        }
++        if (n > 0 && std::fread(p, 1, (size_t) n, f) != (size_t) n) {
++            throw error("cut short");
++        }
++        if (sum) {
++            crc = crc32_of((const uint8_t *) p, (size_t) n, crc);
++        }
++        left -= n;
++    }
++    void skip(uint64_t n) {
++        if (n > left) {
++            throw error("cut short (a length past its record)");
++        }
++        if (!seek_by(f, n)) {
++            throw error("cut short");
++        }
++        left -= n;
++    }
++    uint8_t u8() {
++        uint8_t v = 0;
++        read(&v, 1);
++        return v;
++    }
++    uint32_t u32() {
++        uint8_t b[4];
++        read(b, 4);
++        return (uint32_t) b[0] | (uint32_t) b[1] << 8 | (uint32_t) b[2] << 16 | (uint32_t) b[3] << 24;
++    }
++    uint64_t u64() {
++        uint8_t  b[8];
++        uint64_t v = 0;
++        read(b, 8);
++        for (int i = 0; i < 8; ++i) {
++            v |= (uint64_t) b[i] << (8 * i);
++        }
++        return v;
++    }
++};
++
++// The header and the record's length of a one-record file; returns the record's CRC-32 as written.
++uint32_t read_head(std::FILE * f, const std::string & key, uint64_t file_size, file_part_reader & r) {
++    const size_t         fixed = 12;  // magic, version, the key's length
++    std::vector<uint8_t> h(fixed + key.size() + 8);
++    if (file_size < fixed + 8 || std::fread(h.data(), 1, fixed, f) != fixed) {
++        throw error("cut short");
++    }
++    if (std::memcmp(h.data(), FILE_MAGIC, 4) != 0) {
++        throw error("not a kept conversation's file");
++    }
++    reader hr{h.data() + 4, 8};
++    if (hr.u32() != FILE_VERSION) {
++        throw error("another version of the layout");
++    }
++    if (hr.u32() != (uint32_t) key.size()) {
++        throw error("another model's, engine's or settings'");
++    }
++    if (std::fread(h.data() + fixed, 1, key.size() + 8, f) != key.size() + 8) {
++        throw error("cut short");
++    }
++    if (std::memcmp(h.data() + fixed, key.data(), key.size()) != 0) {
++        throw error("another model's, engine's or settings'");
++    }
++    reader tr{h.data() + fixed + key.size(), 8};
++    const uint32_t n_rec = tr.u32();
++    if (tr.u32() != crc32_of(h.data(), fixed + key.size() + 4)) {
++        throw error("its header is damaged");
++    }
++    if (n_rec != 1) {
++        throw error("not one conversation");
++    }
++    uint8_t lc[12];
++    if (std::fread(lc, 1, 12, f) != 12) {
++        throw error("cut short");
++    }
++    reader lr{lc, 12};
++    const uint64_t len = lr.u64();
++    const uint32_t crc = lr.u32();
++    const uint64_t at  = fixed + key.size() + 8 + 12;
++    if (len != file_size - at) {
++        throw error("its record and its size differ");
++    }
++    r.f    = f;
++    r.left = len;
++    return crc;
++}
++
++uint64_t size_of(const std::filesystem::path & p) {
++    std::error_code ec;
++    const uintmax_t s = std::filesystem::file_size(p, ec);
++    if (ec) {
++        throw error("its size is unknown");
++    }
++    return (uint64_t) s;
++}
++
++// Reads a conversation's file whole: the history, the state and the points, the CRC-32 checked. Throws on anything
++// that does not check.
++kept_conv read_conv_file(const std::filesystem::path & path, const std::string & key) {
++    const uint64_t   fsz = size_of(path);
++    file_closer      fc{open_file(path, "rb")};
++    file_part_reader r{};
++    if (fc.f == nullptr) {
++        throw error("cannot open it");
++    }
++    const uint32_t crc = read_head(fc.f, key, fsz, r);
++    kept_conv      c;
++    c.used             = r.u64();
++    c.pinned           = r.u8() != 0;
++    const uint64_t nh  = r.u64();
++    if (nh == 0 || nh > r.left / 4) {
++        throw error("a history of a wrong length");
++    }
++    std::vector<uint8_t> hb((size_t) nh * 4);
++    r.read(hb.data(), hb.size());
++    c.hist.resize((size_t) nh);
++    for (size_t i = 0; i < c.hist.size(); ++i) {
++        c.hist[i] = (int32_t) ((uint32_t) hb[4 * i] | (uint32_t) hb[4 * i + 1] << 8 | (uint32_t) hb[4 * i + 2] << 16 |
++                               (uint32_t) hb[4 * i + 3] << 24);
++    }
++    const uint64_t sl = r.u64();
++    if (sl > r.left) {
++        throw error("a state of a wrong length");
++    }
++    c.state.resize((size_t) sl);
++    r.read(c.state.data(), sl);
++    const uint32_t np = r.u32();
++    if (np > 4096) {
++        throw error("too many restore points");
++    }
++    for (uint32_t k = 0; k < np; ++k) {
++        kept_point kp;
++        kp.pos             = (int64_t) r.u64();
++        kp.root            = r.u8() != 0;
++        const uint64_t bl  = r.u64();
++        if (bl > r.left) {
++            throw error("a restore point of a wrong length");
++        }
++        kp.bytes.resize((size_t) bl);
++        r.read(kp.bytes.data(), bl);
++        if (kp.pos <= 0 || kp.pos > (int64_t) nh) {
++            throw error("a restore point past its conversation");
++        }
++        c.pts.push_back(std::move(kp));
++    }
++    if (r.left != 0) {
++        throw error("bytes past its end");
++    }
++    if (r.crc != crc) {
++        throw error("damaged (CRC-32)");
++    }
++    forget_pages(fc.f, false);
++    return c;
++}
++
++// The history and the points' positions of a conversation's file, its state skipped (the disk tier's index at the
++// start; the CRC-32 is checked when the file is read whole).
++void scan_conv_file(const std::filesystem::path & path, const std::string & key, std::vector<int32_t> & hist,
++                    std::vector<int64_t> & pos) {
++    const uint64_t   fsz = size_of(path);
++    file_closer      fc{open_file(path, "rb")};
++    file_part_reader r{};
++    if (fc.f == nullptr) {
++        throw error("cannot open it");
++    }
++    read_head(fc.f, key, fsz, r);
++    r.sum = false;
++    r.u64();
++    r.u8();
++    const uint64_t nh = r.u64();
++    if (nh == 0 || nh > r.left / 4) {
++        throw error("a history of a wrong length");
++    }
++    std::vector<uint8_t> hb((size_t) nh * 4);
++    r.read(hb.data(), hb.size());
++    hist.resize((size_t) nh);
++    for (size_t i = 0; i < hist.size(); ++i) {
++        hist[i] = (int32_t) ((uint32_t) hb[4 * i] | (uint32_t) hb[4 * i + 1] << 8 | (uint32_t) hb[4 * i + 2] << 16 |
++                             (uint32_t) hb[4 * i + 3] << 24);
++    }
++    r.skip(r.u64());
++    const uint32_t np = r.u32();
++    if (np > 4096) {
++        throw error("too many restore points");
++    }
++    pos.clear();
++    for (uint32_t k = 0; k < np; ++k) {
++        const int64_t p = (int64_t) r.u64();
++        r.u8();
++        r.skip(r.u64());
++        if (p <= 0 || p > (int64_t) nh) {
++            throw error("a restore point past its conversation");
++        }
++        pos.push_back(p);
++    }
++    if (r.left != 0) {
++        throw error("bytes past its end");
++    }
++}
++
++uint64_t fnv64(const std::vector<int32_t> & v) {
++    uint64_t h = 0xcbf29ce484222325ull;
++    for (int32_t t : v) {
++        for (int i = 0; i < 4; ++i) {
++            h = (h ^ (uint8_t) ((uint32_t) t >> (8 * i))) * 0x100000001b3ull;
++        }
++    }
++    return h;
++}
++
++}  // namespace
++
++// --- the pool ----------------------------------------------------------------------------------------------------------
++struct convo_pool::impl {
++    struct disk_entry {
++        std::filesystem::path path;
++        std::vector<int32_t>  hist;
++        std::vector<int64_t>  pos;
++        uint64_t              bytes = 0;  // the file's
++        uint64_t              used  = 0;
++        uint64_t              op    = 0;  // the write that makes the file (0: there before this start)
++    };
++    struct op {
++        uint64_t                         id = 0;
++        std::filesystem::path            path;
++        std::shared_ptr<const kept_conv> c;  // null: the file is removed
++        uint64_t                         bytes = 0;
++    };
++    // the RAM the writes waiting may hold before one more waits for them (one is always taken)
++    static constexpr uint64_t QUEUE_BYTES = 4ull << 30;
++
++    backend &     be;
++    convo_options o;
++    convo::log_fn log;
++    bool          io = false;
++
++    std::vector<kept_conv> kept;
++    uint64_t               kept_b = 0;
++    uint64_t               tick   = 0;
++    std::vector<kept_conv> stashed;  // the live conversations save() writes to the file too (convo::stash)
++    size_t                 saved_n   = 0;  // what the end has written to the disk tier so far
++    uint64_t               saved_tok = 0;
++
++    std::vector<disk_entry> disk;
++    uint64_t                disk_b   = 0;
++    uint64_t                names    = 0;
++    bool                    dir_made = false;
++
++    // the writer: the worker hands it writes and removals in order; what it says waits in `notes` for the worker
++    mutable std::mutex       m;
++    std::condition_variable  cv;
++    std::deque<op>           q;
++    uint64_t                 q_bytes = 0, next_op = 1, done_op = 0;
++    std::set<uint64_t>       failed;
++    std::vector<std::string> notes;
++    bool                     stop = false;
++    std::thread              th;
++
++    impl(backend & b, const convo_options & opt, convo::log_fn l) : be(b), o(opt), log(std::move(l)) {
++        io = be.state_io();
++    }
++
++    ~impl() {
++        {
++            std::lock_guard<std::mutex> lk(m);
++            stop = true;
++        }
++        cv.notify_all();
++        if (th.joinable()) {
++            th.join();  // (the writes asked for are done first: they are conversations to keep)
++        }
++    }
++
++    void say(const std::string & s) {
++        if (log) {
++            log(s);
++        }
++    }
++
++    bool disk_on() const { return io && !o.dir.empty() && o.dir_bytes > 0; }
++
++    // what the writer said, and the entries whose file it could not write
++    void drain() {
++        std::vector<std::string> n;
++        std::set<uint64_t>       f;
++        {
++            std::lock_guard<std::mutex> lk(m);
++            n.swap(notes);
++            f.swap(failed);
++        }
++        for (const std::string & s : n) {
++            say(s);
++        }
++        if (!f.empty()) {
++            for (size_t i = 0; i < disk.size();) {
++                if (f.count(disk[i].op)) {
++                    disk_b -= std::min(disk_b, disk[i].bytes);
++                    disk.erase(disk.begin() + (ptrdiff_t) i);
++                } else {
++                    ++i;
++                }
++            }
++        }
++    }
++
++    void writer() {
++        for (;;) {
++            op w;
++            {
++                std::unique_lock<std::mutex> lk(m);
++                cv.wait(lk, [&] { return stop || !q.empty(); });
++                if (q.empty()) {
++                    return;
++                }
++                w = std::move(q.front());
++                q.pop_front();
++            }
++            std::string why;
++            bool        ok = true;
++            if (w.c) {
++                ok = write_conv_file(w.path, o.key, *w.c, why);
++            } else {
++                std::error_code ec;
++                std::filesystem::remove(w.path, ec);
++            }
++            w.c.reset();  // (the RAM it held goes back now)
++            {
++                std::lock_guard<std::mutex> lk(m);
++                q_bytes -= std::min(q_bytes, w.bytes);
++                done_op = w.id;
++                if (!ok) {
++                    failed.insert(w.id);
++                    notes.push_back("maya-qwen4moe: slots: a conversation was not written to the disk: " + why);
++                }
++            }
++            cv.notify_all();
++        }
++    }
++
++    uint64_t enqueue(const std::filesystem::path & path, std::shared_ptr<const kept_conv> c, uint64_t bytes) {
++        std::unique_lock<std::mutex> lk(m);
++        cv.wait(lk, [&] { return q.empty() || q_bytes + bytes <= QUEUE_BYTES; });
++        const uint64_t id = next_op++;
++        q.push_back(op{id, path, std::move(c), bytes});
++        q_bytes += bytes;
++        if (!th.joinable()) {
++            th = std::thread([this] { writer(); });
++        }
++        cv.notify_all();
++        return id;
++    }
++
++    void wait_disk() {
++        std::unique_lock<std::mutex> lk(m);
++        const uint64_t               last = next_op - 1;
++        cv.wait(lk, [&] { return done_op >= last; });
++    }
++
++    bool make_dir() {
++        if (dir_made) {
++            return true;
++        }
++        std::error_code ec;
++        std::filesystem::create_directories(std::filesystem::u8path(o.dir), ec);
++        if (ec) {
++            say("maya-qwen4moe: slots: no disk tier: cannot make " + o.dir + ": " + ec.message());
++            o.dir.clear();
++            return false;
++        }
++        dir_made = true;
++        return true;
++    }
++
++    uint64_t file_bytes_of(const kept_conv & c) const {
++        uint64_t b = 4 + 4 + 4 + o.key.size() + 4 + 4 + 8 + 4;  // the header, the record's length and CRC-32
++        b += 8 + 1 + 8 + 4 * (uint64_t) c.hist.size() + 8 + c.state.size() + 4;
++        for (const kept_point & k : c.pts) {
++            b += 8 + 1 + 8 + k.bytes.size();
++        }
++        return b;
++    }
++
++    void remove_entry(size_t i) {
++        enqueue(disk[i].path, nullptr, 0);
++        disk_b -= std::min(disk_b, disk[i].bytes);
++        disk.erase(disk.begin() + (ptrdiff_t) i);
++    }
++
++    void remove_lru(size_t keep = SIZE_MAX) {
++        size_t lru = SIZE_MAX;
++        for (size_t i = 0; i < disk.size(); ++i) {
++            if (i != keep && (lru == SIZE_MAX || disk[i].used < disk[lru].used)) {
++                lru = i;
++            }
++        }
++        if (lru == SIZE_MAX) {
++            return;
++        }
++        say(fmt("maya-qwen4moe: slots: gave up a conversation of %zu tokens on the disk (%.1f MiB; the least recently "
++                "used)", disk[lru].hist.size(), mib(disk[lru].bytes)));
++        remove_entry(lru);
++    }
++
++    // c to the disk tier: a file of its own, written by the writer; the files of conversations it goes on from are
++    // removed (it holds what they hold), the least recently used given up while the files would be over dir_bytes
++    void spill(kept_conv && c) {
++        if (!disk_on() || !make_dir()) {
++            return;
++        }
++        drain();
++        for (size_t i = 0; i < disk.size();) {
++            const disk_entry & e = disk[i];
++            if (e.hist.size() <= c.hist.size() && std::equal(e.hist.begin(), e.hist.end(), c.hist.begin())) {
++                remove_entry(i);
++            } else {
++                ++i;
++            }
++        }
++        const uint64_t fb = file_bytes_of(c);
++        if (fb > o.dir_bytes) {
++            say(fmt("maya-qwen4moe: slots: a conversation of %zu tokens (%.1f MiB) is not written to the disk: over "
++                    "its %.0f MiB", c.hist.size(), mib(fb), mib(o.dir_bytes)));
++            return;
++        }
++        while (!disk.empty() && disk_b > o.dir_bytes - fb) {
++            remove_lru();
++        }
++        const uint64_t uniq = (uint64_t) std::chrono::system_clock::now().time_since_epoch().count() ^ (++names << 48);
++        disk_entry     e;
++        e.path  = std::filesystem::u8path(o.dir) / fmt("%016llx-%zu-%016llx.q4conv", (unsigned long long) fnv64(c.hist),
++                                                       c.hist.size(), (unsigned long long) uniq);
++        e.hist  = c.hist;
++        e.pos   = c.positions();
++        e.bytes = fb;
++        e.used  = c.used;
++        const uint64_t bytes = c.bytes();
++        e.op    = enqueue(e.path, std::make_shared<const kept_conv>(std::move(c)), bytes);
++        disk_b += fb;
++        disk.push_back(std::move(e));
++    }
++
++    void erase(size_t i) {
++        kept_b -= std::min(kept_b, kept[i].bytes());
++        kept.erase(kept.begin() + (ptrdiff_t) i);
++    }
++
++    // kept[i] out of the list (its bytes counted out before they move)
++    kept_conv take_out(size_t i) {
++        kept_b -= std::min(kept_b, kept[i].bytes());
++        kept_conv c = std::move(kept[i]);
++        kept.erase(kept.begin() + (ptrdiff_t) i);
++        return c;
++    }
++
++    // a kept conversation the RAM limits give up: to the disk tier when it is long enough, else dropped
++    void give_up(size_t i) {
++        kept_conv c = take_out(i);
++        if (disk_on() && (int64_t) c.hist.size() >= o.dir_min) {
++            say(fmt("maya-qwen4moe: slots: moved a kept conversation of %zu tokens (%.1f MiB; the least recently used "
++                    "in RAM) to the disk", c.hist.size(), mib(c.bytes())));
++            spill(std::move(c));
++        } else {
++            say(fmt("maya-qwen4moe: slots: gave up a kept conversation of %zu tokens (%.1f MiB; the least recently "
++                    "used)", c.hist.size(), mib(c.bytes())));
++        }
++    }
++
++    // the limits: keep_max unpinned ones (and one pinned beyond), keep_bytes (one is kept even when it alone is
++    // over); the least recently used given up first, the pinned ones last, never `newest`
++    // (extra: more allowed, as when the file is read: save() writes the live conversation and a pinned one too)
++    void limit(size_t newest, size_t extra = 0) {
++        const size_t cap = (size_t) std::max(0, o.keep_max) + extra;
++        for (;;) {
++            size_t unpinned = 0;
++            for (const kept_conv & c : kept) {
++                unpinned += c.pinned ? 0 : 1;
++            }
++            const bool too_many = unpinned > cap || kept.size() > cap + 1;
++            const bool too_big  = kept_b > o.keep_bytes && kept.size() > 1;
++            if (!too_many && !too_big) {
++                return;
++            }
++            size_t lru = SIZE_MAX;
++            for (int pass = 0; pass < 2 && lru == SIZE_MAX; ++pass) {
++                for (size_t i = 0; i < kept.size(); ++i) {
++                    if (i == newest || (pass == 0 && kept[i].pinned)) {
++                        continue;
++                    }
++                    if (lru == SIZE_MAX || kept[i].used < kept[lru].used) {
++                        lru = i;
++                    }
++                }
++            }
++            if (lru == SIZE_MAX) {
++                if (newest < kept.size() && kept.size() == 1 && too_many) {
++                    give_up(newest);  // (keep_max 0 and not pinned)
++                }
++                return;
++            }
++            give_up(lru);
++            if (newest != SIZE_MAX && lru < newest) {
++                --newest;
++            }
++        }
++    }
++
++    void add(kept_conv && c) {
++        kept_b += c.bytes();
++        kept.push_back(std::move(c));
++        limit(kept.size() - 1);
++    }
++
++    struct hit {
++        int     where = 0;  // 0: none, 1: RAM, 2: the disk
++        size_t  i     = 0;
++        int64_t r     = 0;
++    };
++
++    // the conversation set aside that goes furthest into ids, beyond r_best: in RAM (equal ones by recency), else on
++    // the disk when it goes further still
++    hit best(const std::vector<int32_t> & ids, int64_t r_best) {
++        drain();
++        hit h;
++        h.r = r_best;
++        for (size_t i = 0; i < kept.size(); ++i) {
++            int64_t       at = -1;
++            const int64_t r  = reach_of(kept[i].hist, kept[i].positions(), ids, &at);
++            if (r > h.r || (r == h.r && h.where == 1 && r > 0 && kept[i].used > kept[h.i].used)) {
++                h.where = 1;
++                h.i     = i;
++                h.r     = r;
++            }
++        }
++        for (size_t i = 0; i < disk.size(); ++i) {
++            int64_t       at = -1;
++            const int64_t r  = reach_of(disk[i].hist, disk[i].pos, ids, &at);
++            if (r > h.r) {
++                h.where = 2;
++                h.i     = i;
++                h.r     = r;
++            }
++        }
++        return h;
++    }
++
++    // the conversation h names, out of RAM, or read from its file (which stays: it is still that conversation's);
++    // throws when the file does not check (it is removed then)
++    kept_conv take(const hit & h) {
++        if (h.where == 1) {
++            return take_out(h.i);
++        }
++        const std::filesystem::path path = disk[h.i].path;
++        const uint64_t              op   = disk[h.i].op;
++        {
++            std::unique_lock<std::mutex> lk(m);
++            cv.wait(lk, [&] { return done_op >= op; });  // (a file still being written: its write first)
++        }
++        drain();
++        size_t i = SIZE_MAX;
++        for (size_t k = 0; k < disk.size(); ++k) {
++            if (disk[k].path == path) {
++                i = k;
++            }
++        }
++        if (i == SIZE_MAX) {
++            throw error("its file could not be written");
++        }
++        const auto t0 = std::chrono::steady_clock::now();
++        try {
++            kept_conv c = read_conv_file(path, o.key);
++            if (c.hist != disk[i].hist) {
++                throw error("another conversation than its index says");
++            }
++            c.used        = ++tick;
++            c.pinned      = false;
++            disk[i].used  = c.used;
++            say(fmt("maya-qwen4moe: slots: read a conversation of %zu tokens (%.1f MiB) from the disk in %.0f ms",
++                    c.hist.size(), mib(c.bytes()),
++                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count()));
++            return c;
++        } catch (...) {
++            remove_entry(i);
++            throw;
++        }
++    }
++
++    int64_t reach(const std::vector<int32_t> & ids) const {
++        int64_t r = 0, at = -1;
++        for (const kept_conv & c : kept) {
++            r = std::max(r, reach_of(c.hist, c.positions(), ids, &at));
++        }
++        for (const disk_entry & e : disk) {
++            r = std::max(r, reach_of(e.hist, e.pos, ids, &at));
++        }
++        return r;
++    }
++
++    // --- the end and the start ------------------------------------------------------------------------------------
++    // c to the disk tier at the end (the files' times are the order the next start reads them in)
++    void put_saved(kept_conv && c) {
++        if ((int64_t) c.hist.size() >= o.dir_min) {
++            ++saved_n;
++            saved_tok += c.hist.size();
++            spill(std::move(c));
++        }
++    }
++
++    void save_begin() {
++        if (!io || !disk_on()) {
++            return;
++        }
++        drain();
++        std::stable_sort(kept.begin(), kept.end(), [](const kept_conv & a, const kept_conv & b) { return a.used < b.used; });
++        std::vector<kept_conv> all;
++        all.swap(kept);
++        kept_b = 0;
++        for (kept_conv & c : all) {
++            put_saved(std::move(c));
++        }
++    }
++
++    void save() {
++        drain();
++        std::vector<kept_conv> all;
++        all.swap(stashed);
++        if (!io) {
++            return;
++        }
++        if (disk_on()) {
++            save_begin();  // (when the caller did not)
++            for (kept_conv & c : all) {
++                put_saved(std::move(c));
++            }
++            wait_disk();
++            drain();
++            say(fmt("maya-qwen4moe: slots: wrote %zu conversation%s (%llu tokens) to the disk; ", saved_n,
++                    saved_n == 1 ? "" : "s", (unsigned long long) saved_tok) +
++                o.dir + fmt(" holds %zu (%.1f MiB)", disk.size(), mib(disk_b)));
++            saved_n   = 0;
++            saved_tok = 0;
++            return;
++        }
++        if (o.file.empty()) {
++            return;
++        }
++        std::stable_sort(all.begin(), all.end(), [](const kept_conv & a, const kept_conv & b) { return a.used > b.used; });
++        std::vector<size_t> order;
++        for (size_t i = 0; i < kept.size(); ++i) {
++            order.push_back(i);
++        }
++        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return kept[a].used > kept[b].used; });
++
++        std::vector<std::vector<uint8_t>> recs;
++        uint64_t                          total = 4 + 4 + 4 + o.key.size() + 4 + 4;
++        size_t                            n_tok = 0;
++        auto                              add_rec = [&](const kept_conv & c) {
++            std::vector<uint8_t> body;
++            put_conv(body, c);
++            std::vector<uint8_t> r;
++            put_u64(r, (uint64_t) body.size());
++            put_u32(r, crc32_of(body.data(), body.size()));
++            r.insert(r.end(), body.begin(), body.end());
++            if (r.size() > o.file_bytes || total > o.file_bytes - r.size()) {
++                say(fmt("maya-qwen4moe: slots: a conversation of %zu tokens (%.1f MiB) is not written: the file "
++                        "would be over its %.0f MiB",
++                        c.hist.size(), mib(r.size()), mib(o.file_bytes)));
++                return;
++            }
++            total += r.size();
++            n_tok += c.hist.size();
++            recs.push_back(std::move(r));
++        };
++        for (const kept_conv & c : all) {
++            add_rec(c);
++        }
++        for (size_t i : order) {
++            add_rec(kept[i]);
++        }
++        const std::vector<uint8_t> head = file_head(o.key, (uint32_t) recs.size());
++
++        const std::filesystem::path p   = std::filesystem::u8path(o.file);
++        std::filesystem::path       tmp = p;
++        tmp += ".tmp";
++        std::error_code ec;
++        {
++            std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
++            f.write((const char *) head.data(), (std::streamsize) head.size());
++            for (const auto & r : recs) {
++                f.write((const char *) r.data(), (std::streamsize) r.size());
++            }
++            f.flush();
++            if (!f) {
++                f.close();
++                std::filesystem::remove(tmp, ec);
++                say("maya-qwen4moe: slots: could not write " + o.file + " (kept conversations not saved)");
++                return;
++            }
++        }
++        std::filesystem::rename(tmp, p, ec);
++        if (ec) {
++            std::error_code ec2;
++            std::filesystem::remove(tmp, ec2);
++            say("maya-qwen4moe: slots: could not rename the kept conversations' file to " + o.file + ": " +
++                ec.message());
++            return;
++        }
++        say(fmt("maya-qwen4moe: slots: wrote %zu conversation%s (%zu tokens, %.1f MiB) to ", recs.size(),
++                recs.size() == 1 ? "" : "s", n_tok, mib(total)) +
++            o.file);
++    }
++
++    void load(const std::function<int32_t()> & get_seq) {
++        if (!io) {
++            return;
++        }
++        if (!o.file.empty()) {
++            load_file(get_seq);
++        }
++        if (disk_on()) {
++            scan_dir();
++        }
++    }
++
++    // the disk tier's files: their histories and points' positions (the index), the least recently written first
++    void scan_dir() {
++        const std::filesystem::path dir = std::filesystem::u8path(o.dir);
++        std::error_code             ec;
++        if (!std::filesystem::is_directory(dir, ec)) {
++            return;
++        }
++        dir_made = true;
++        struct found {
++            disk_entry                      e;
++            std::filesystem::file_time_type t;
++        };
++        std::vector<found> fs;
++        size_t             other = 0;
++        for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
++            const std::filesystem::path & p    = it->path();
++            const std::string             name = path_text(p.filename());
++            auto ends = [&](const char * x) {
++                const size_t n = std::strlen(x);
++                return name.size() >= n && name.compare(name.size() - n, n, x) == 0;
++            };
++            std::error_code fe;
++            if (ends(".q4conv.tmp")) {
++                std::filesystem::remove(p, fe);  // a write cut short (the engine was killed while writing)
++                continue;
++            }
++            if (!ends(".q4conv") || !it->is_regular_file(fe)) {
++                continue;
++            }
++            found f;
++            try {
++                scan_conv_file(p, o.key, f.e.hist, f.e.pos);
++                f.e.path  = p;
++                f.e.bytes = size_of(p);
++                f.t       = std::filesystem::last_write_time(p, fe);
++            } catch (const std::exception &) {
++                ++other;  // (another model's, engine's or settings', or damaged: left as it is)
++                continue;
++            }
++            fs.push_back(std::move(f));
++        }
++        std::sort(fs.begin(), fs.end(), [](const found & a, const found & b) { return a.t < b.t; });
++        uint64_t tok = 0;
++        for (found & f : fs) {
++            f.e.used = ++tick;
++            disk_b += f.e.bytes;
++            tok += f.e.hist.size();
++            disk.push_back(std::move(f.e));
++        }
++        while (!disk.empty() && disk_b > o.dir_bytes) {
++            remove_lru();
++        }
++        say(fmt("maya-qwen4moe: slots: %zu conversation%s (%llu tokens, %.1f MiB) on the disk in ", disk.size(),
++                disk.size() == 1 ? "" : "s", (unsigned long long) tok, mib(disk_b)) +
++            o.dir + (other ? fmt(" (%zu other files not used: another model's, engine's or settings', or damaged)", other)
++                           : std::string()));
++    }
++
++    void load_file(const std::function<int32_t()> & get_seq) {
++        const std::filesystem::path p = std::filesystem::u8path(o.file);
++        std::error_code             ec;
++        std::filesystem::path       tmp = p;
++        tmp += ".tmp";
++        std::filesystem::remove(tmp, ec);  // a save cut short (the engine was killed while writing)
++        if (!std::filesystem::exists(p, ec)) {
++            return;
++        }
++        const uintmax_t size = std::filesystem::file_size(p, ec);
++        if (ec || size > o.file_bytes || size > (uintmax_t) SIZE_MAX / 2) {
++            say("maya-qwen4moe: slots: " + o.file + " is not read (its size is unknown or over the cap)");
++            return;
++        }
++        std::vector<uint8_t> buf((size_t) size);
++        {
++            std::ifstream f(p, std::ios::binary);
++            f.read((char *) buf.data(), (std::streamsize) buf.size());
++            if (!f) {
++                say("maya-qwen4moe: slots: could not read " + o.file);
++                return;
++            }
++        }
++        reader   r{buf.data(), buf.size()};
++        uint32_t n_rec = 0;
++        try {
++            const uint8_t * magic = r.take(4);
++            if (std::memcmp(magic, FILE_MAGIC, 4) != 0) {
++                throw error("not a kept conversations' file");
++            }
++            if (r.u32() != FILE_VERSION) {
++                throw error("another version of the layout");
++            }
++            const uint32_t kl  = r.u32();
++            const uint8_t * kp = r.take(kl);
++            n_rec              = r.u32();
++            const size_t   hn  = (size_t) (r.p - buf.data());
++            if (r.u32() != crc32_of(buf.data(), hn)) {
++                throw error("its header is damaged");
++            }
++            if (std::string((const char *) kp, kl) != o.key) {
++                throw error("another model's, engine's or settings'");
++            }
++        } catch (const std::exception & e) {
++            say("maya-qwen4moe: slots: " + o.file + " is not read: " + e.what());
++            return;
++        }
++        size_t taken = 0, refused = 0;
++        for (uint32_t i = 0; i < n_rec && r.left > 0; ++i) {
++            kept_conv       c;
++            uint64_t        len = 0;
++            uint32_t        crc = 0;
++            const uint8_t * b   = nullptr;
++            try {
++                len = r.u64();
++                crc = r.u32();
++                b   = r.take(len);
++            } catch (const std::exception &) {
++                ++refused;
++                say(fmt("maya-qwen4moe: slots: ") + o.file + " is cut short: its other conversations are not read");
++                break;
++            }
++            try {
++                if (crc32_of(b, (size_t) len) != crc) {
++                    throw error("damaged (CRC-32)");
++                }
++                reader q{b, (size_t) len};
++                q.u64();
++                q.u8();
++                const uint64_t nh = q.u64();
++                if (nh == 0 || nh > (uint64_t) q.left / 4) {
++                    throw error("a history of a wrong length");
++                }
++                c.hist.resize((size_t) nh);
++                for (auto & t : c.hist) {
++                    t = (int32_t) q.u32();
++                }
++                const uint64_t sl = q.u64();
++                const uint8_t * s = q.take(sl);
++                c.state.assign(s, s + sl);
++                const uint32_t np = q.u32();
++                if (np > (uint32_t) std::max(0, o.points_max) + 64u) {
++                    throw error("too many restore points");
++                }
++                for (uint32_t k = 0; k < np; ++k) {
++                    kept_point kp;
++                    kp.pos = (int64_t) q.u64();
++                    kp.root = q.u8() != 0;
++                    const uint64_t bl = q.u64();
++                    const uint8_t * bb = q.take(bl);
++                    kp.bytes.assign(bb, bb + bl);
++                    if (kp.pos <= 0 || kp.pos > (int64_t) nh) {
++                        throw error("a restore point past its conversation");
++                    }
++                    c.pts.push_back(std::move(kp));
++                }
++                if (q.left != 0) {
++                    throw error("bytes past its end");
++                }
++                // what the backend says of the bytes (it checks the model, the geometry and every length)
++                const int32_t seq = get_seq();
++                be.seq_read(seq, c.state.data(), c.state.size());
++                const int64_t got = be.seq_len(seq);
++                be.seq_clear(seq);
++                if (got != (int64_t) nh) {
++                    throw error("its state and its history differ in length");
++                }
++                for (const kept_point & k : c.pts) {
++                    const restore_point rp = be.rp_read(k.bytes.data(), k.bytes.size());
++                    be.rp_free(rp.id);
++                    if (rp.pos != k.pos) {
++                        throw error("a restore point at another position");
++                    }
++                }
++            } catch (const std::exception & e) {
++                ++refused;
++                say(fmt("maya-qwen4moe: slots: conversation %u of ", i + 1) + o.file + " is not read: " + e.what());
++                continue;
++            }
++            c.used   = (uint64_t) (n_rec - i);
++            c.pinned = false;
++            kept_b += c.bytes();
++            kept.push_back(std::move(c));
++            ++taken;
++        }
++        tick = std::max<uint64_t>(tick, n_rec);
++        limit(SIZE_MAX, 2);  // all save() wrote: the live conversation, keep_max kept ones and a pinned one
++        say(fmt("maya-qwen4moe: slots: read %zu conversation%s from ", taken, taken == 1 ? "" : "s") + o.file +
++            (refused ? fmt(" (%zu refused)", refused) : std::string()));
++    }
++};
++
++convo_pool::convo_pool(backend & be, const convo_options & o, convo::log_fn log) : p_(new impl(be, o, std::move(log))) {}
+ 
+-const char     FILE_MAGIC[4] = {'Q', '4', 'C', 'V'};
+-const uint32_t FILE_VERSION  = 1;
++convo_pool::~convo_pool() = default;
+ 
+-// --- little-endian bytes ---------------------------------------------------------------------------------------
+-void put_u8(std::vector<uint8_t> & o, uint8_t v) {
+-    o.push_back(v);
++int64_t convo_pool::reach(const std::vector<int32_t> & ids) const {
++    return p_->reach(ids);
+ }
+ 
+-void put_u32(std::vector<uint8_t> & o, uint32_t v) {
+-    for (int i = 0; i < 4; ++i) {
+-        o.push_back((uint8_t) (v >> (8 * i)));
++void convo_pool::save_begin() {
++    try {
++        p_->save_begin();
++    } catch (const std::exception & e) {
++        p_->say(std::string("maya-qwen4moe: slots: the kept conversations were not written: ") + e.what());
+     }
+ }
+ 
+-void put_u64(std::vector<uint8_t> & o, uint64_t v) {
+-    for (int i = 0; i < 8; ++i) {
+-        o.push_back((uint8_t) (v >> (8 * i)));
++void convo_pool::save() {
++    try {
++        p_->save();
++    } catch (const std::exception & e) {
++        p_->say(std::string("maya-qwen4moe: slots: the kept conversations were not written: ") + e.what());
+     }
+ }
+ 
+-void put_bytes(std::vector<uint8_t> & o, const std::vector<uint8_t> & b) {
+-    put_u64(o, (uint64_t) b.size());
+-    o.insert(o.end(), b.begin(), b.end());
++void convo_pool::wait_disk() {
++    p_->wait_disk();
++    p_->drain();
+ }
+ 
+-// A reader that checks every length against the bytes left before it uses it.
+-struct reader {
+-    const uint8_t * p;
+-    size_t          left;
++size_t convo_pool::size() const {
++    return p_->kept.size();
++}
+ 
+-    void need(uint64_t n) const {
+-        if (n > (uint64_t) left) {
+-            throw error("cut short");
+-        }
+-    }
+-    uint8_t u8() {
+-        need(1);
+-        const uint8_t v = p[0];
+-        ++p;
+-        --left;
+-        return v;
+-    }
+-    uint32_t u32() {
+-        need(4);
+-        uint32_t v = 0;
+-        for (int i = 0; i < 4; ++i) {
+-            v |= (uint32_t) p[i] << (8 * i);
+-        }
+-        p += 4;
+-        left -= 4;
+-        return v;
+-    }
+-    uint64_t u64() {
+-        need(8);
+-        uint64_t v = 0;
+-        for (int i = 0; i < 8; ++i) {
+-            v |= (uint64_t) p[i] << (8 * i);
+-        }
+-        p += 8;
+-        left -= 8;
+-        return v;
+-    }
+-    // n bytes in place
+-    const uint8_t * take(uint64_t n) {
+-        need(n);
+-        const uint8_t * at = p;
+-        p += n;
+-        left -= (size_t) n;
+-        return at;
+-    }
+-};
++uint64_t convo_pool::bytes() const {
++    return p_->kept_b;
++}
+ 
+-}  // namespace
++size_t convo_pool::on_disk() const {
++    return p_->disk.size();
++}
+ 
+-uint32_t crc32_of(const uint8_t * data, size_t n, uint32_t crc) {
+-    static uint32_t table[256];
+-    static bool     made = [] {
+-        for (uint32_t i = 0; i < 256; ++i) {
+-            uint32_t c = i;
+-            for (int k = 0; k < 8; ++k) {
+-                c = (c & 1u) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+-            }
+-            table[i] = c;
+-        }
+-        return true;
+-    }();
+-    (void) made;
+-    crc = ~crc;
+-    for (size_t i = 0; i < n; ++i) {
+-        crc = table[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
+-    }
+-    return ~crc;
++uint64_t convo_pool::disk_bytes() const {
++    return p_->disk_b;
+ }
+ 
++
+ struct convo::impl {
+     struct point {
+         int32_t  id    = -1;
+@@ -134,27 +1325,6 @@ struct convo::impl {
+         bool     root  = false;
+         bool     prot  = false;  // the current prompt's len - 1 or last-turn point: given up just before the root
+     };
+-    struct kept_point {
+-        int64_t              pos  = 0;
+-        bool                 root = false;
+-        std::vector<uint8_t> bytes;
+-    };
+-    struct kept_conv {
+-        std::vector<int32_t>    hist;
+-        std::vector<uint8_t>    state;
+-        std::vector<kept_point> pts;
+-        uint64_t                used   = 0;
+-        bool                    pinned = false;
+-
+-        uint64_t bytes() const {
+-            uint64_t b = state.size() + hist.size() * sizeof(int32_t);
+-            for (const kept_point & k : pts) {
+-                b += k.bytes.size();
+-            }
+-            return b;
+-        }
+-    };
+-
+     backend &     be;
+     convo_options o;
+     log_fn        log;
+@@ -171,8 +1341,12 @@ struct convo::impl {
+     std::vector<int64_t> plan_roots;  // the root points planned for the read in flight
+     std::vector<int64_t> plan_prot;   // its len - 1 and last-turn points
+ 
+-    std::vector<kept_conv> kept;
+-    uint64_t               kept_b = 0;
++    // the conversations set aside: the convo's own pool, or one shared with other convos
++    std::shared_ptr<convo_pool> pool_sp;
++    convo_pool::impl *          kp  = nullptr;
++    bool                        own = true;
++    const char *                src     = "none";  // where the last prepare went on from
++    bool                        adopted = false;   // the live sequence is what adopt() copied
+     // the steering setting the live and kept conversations were read with (set_steer); 0 = none
+     uint32_t steer_key  = 0;
+     bool     steer_seen = false;
+@@ -180,6 +1354,10 @@ struct convo::impl {
+     impl(backend & b, const convo_options & opt, log_fn l) : be(b), o(opt), log(std::move(l)) {
+         io       = be.state_io();
+         fallback = std::max<uint64_t>(1, be.memory().state_per_seq);
++        own      = !o.pool;
++        pool_sp  = own ? std::make_shared<convo_pool>(b, opt, log) : o.pool;
++        kp       = pool_sp->p_.get();
++        o.pool.reset();
+     }
+ 
+     void say(const std::string & s) {
+@@ -313,92 +1491,18 @@ struct convo::impl {
+     // position of the point used (-1: the history goes on as it is)
+     static int64_t reach(const std::vector<int32_t> & hist, const std::vector<int64_t> & positions,
+                          const std::vector<int32_t> & ids, int64_t * at_point) {
+-        const int64_t n   = (int64_t) ids.size();
+-        const int64_t m   = std::min<int64_t>((int64_t) hist.size(), n);
+-        int64_t       lcp = 0;
+-        while (lcp < m && hist[(size_t) lcp] == ids[(size_t) lcp]) {
+-            ++lcp;
+-        }
+-        *at_point = -1;
+-        if (lcp == (int64_t) hist.size() && lcp < n) {
+-            return lcp;
+-        }
+-        int64_t best = -1;
+-        for (int64_t p : positions) {
+-            if (p <= lcp && p < n && p > best) {
+-                best = p;
+-            }
+-        }
+-        if (best >= 0) {
+-            *at_point = best;
+-            return best;
+-        }
+-        return 0;
+-    }
+-
+-    std::vector<int64_t> live_positions() const {
+-        std::vector<int64_t> v;
+-        for (const point & p : pts) {
+-            v.push_back(p.pos);
+-        }
+-        return v;
+-    }
+-
+-    static std::vector<int64_t> kept_positions(const kept_conv & c) {
+-        std::vector<int64_t> v;
+-        for (const kept_point & p : c.pts) {
+-            v.push_back(p.pos);
+-        }
+-        return v;
+-    }
+-
+-    // --- conversations set aside -------------------------------------------------------------------------------
+-    void kept_erase(size_t i) {
+-        kept_b -= std::min(kept_b, kept[i].bytes());
+-        kept.erase(kept.begin() + (ptrdiff_t) i);
+-    }
+-
+-    // the limits: keep_max unpinned ones (and one pinned beyond), keep_bytes (one is kept even when it alone is
+-    // over); the least recently used given up first, the pinned ones last, never `newest`
+-    // (extra: more allowed, as when the file is read: save() writes the live conversation and a pinned one too)
+-    void kept_limit(size_t newest, size_t extra = 0) {
+-        const size_t cap = (size_t) std::max(0, o.keep_max) + extra;
+-        for (;;) {
+-            size_t unpinned = 0;
+-            for (const kept_conv & c : kept) {
+-                unpinned += c.pinned ? 0 : 1;
+-            }
+-            const bool too_many = unpinned > cap || kept.size() > cap + 1;
+-            const bool too_big  = kept_b > o.keep_bytes && kept.size() > 1;
+-            if (!too_many && !too_big) {
+-                return;
+-            }
+-            size_t lru = SIZE_MAX;
+-            for (int pass = 0; pass < 2 && lru == SIZE_MAX; ++pass) {
+-                for (size_t i = 0; i < kept.size(); ++i) {
+-                    if (i == newest || (pass == 0 && kept[i].pinned)) {
+-                        continue;
+-                    }
+-                    if (lru == SIZE_MAX || kept[i].used < kept[lru].used) {
+-                        lru = i;
+-                    }
+-                }
+-            }
+-            if (lru == SIZE_MAX) {
+-                if (newest < kept.size() && kept.size() == 1 && too_many) {
+-                    kept_erase(newest);  // (keep_max 0 and not pinned)
+-                }
+-                return;
+-            }
+-            say(fmt("maya-qwen4moe: slots: gave up a kept conversation of %zu tokens (%.1f MiB; the least recently "
+-                    "used)", kept[lru].hist.size(), mib(kept[lru].bytes())));
+-            kept_erase(lru);
+-            if (newest != SIZE_MAX && lru < newest) {
+-                --newest;
+-            }
++        return reach_of(hist, positions, ids, at_point);
++    }
++
++    std::vector<int64_t> live_positions() const {
++        std::vector<int64_t> v;
++        for (const point & p : pts) {
++            v.push_back(p.pos);
+         }
++        return v;
+     }
+ 
++    // --- conversations set aside -------------------------------------------------------------------------------
+     // Sets the live conversation aside as bytes. move: the live sequence is emptied (its points freed); else a copy
+     // is kept and the live one goes on as it is.
+     void set_aside(bool move) {
+@@ -423,13 +1527,11 @@ struct convo::impl {
+             }
+             return;
+         }
+-        c.used   = ++tick;
++        c.used   = ++kp->tick;
+         c.pinned = pinned;
+         say(fmt("maya-qwen4moe: slots: set aside a conversation of %zu tokens (%.1f MiB, %zu restore points%s)",
+                 c.hist.size(), mib(c.bytes()), c.pts.size(), c.pinned ? ", kept for its next turn" : ""));
+-        kept_b += c.bytes();
+-        kept.push_back(std::move(c));
+-        kept_limit(kept.size() - 1);
++        kp->add(std::move(c));
+         if (move) {
+             free_all_points();
+             be.seq_clear(seq);
+@@ -486,40 +1588,46 @@ struct convo::impl {
+         int64_t at_live = -1;
+         int64_t r_live  = cold ? 0 : reach(live, live_positions(), ids, &at_live);
+ 
+-        // a kept conversation that goes further (never for a cold request: every prompt is read from token 0)
+-        size_t  best   = SIZE_MAX;
+-        int64_t r_best = r_live;
+-        if (io && !cold) {
+-            for (size_t i = 0; i < kept.size(); ++i) {
+-                int64_t       at = -1;
+-                const int64_t r  = reach(kept[i].hist, kept_positions(kept[i]), ids, &at);
+-                if (r > r_best || (r == r_best && best != SIZE_MAX && r > 0 && kept[i].used > kept[best].used)) {
+-                    best   = i;
+-                    r_best = r;
+-                }
+-            }
+-        }
++        // a kept conversation that goes further (never for a cold request: every prompt is read from token 0; never
++        // for a steered one: the pool holds conversations read without a setting)
+         const bool keep_on = io && (o.keep_max > 0 || pinned);
+-        if (best != SIZE_MAX) {
+-            kept_conv c = std::move(kept[best]);
+-            kept_b -= std::min(kept_b, c.bytes());
+-            kept.erase(kept.begin() + (ptrdiff_t) best);
+-            if (keep_on && ((int64_t) live.size() >= o.keep_min || pinned)) {
+-                set_aside(true);
+-            } else {
+-                free_all_points();
+-                be.seq_clear(seq);
+-                live.clear();
+-                pinned = false;
+-            }
++        bool       took    = false;
++        src                = "none";
++        const convo_pool::impl::hit h =
++            io && !cold && steer_key == 0 ? kp->best(ids, r_live) : convo_pool::impl::hit();
++        if (h.where != 0) {
++            kept_conv c;
++            bool      got = true;
+             try {
+-                take_back(std::move(c));
++                c = kp->take(h);
+             } catch (const std::exception & e) {
+-                say(std::string("maya-qwen4moe: slots: a kept conversation was refused (read from 0): ") + e.what());
++                got = false;
++                say(std::string("maya-qwen4moe: slots: a kept conversation on the disk was refused (read from 0): ") +
++                    e.what());
+             }
+-            r_live = reach(live, live_positions(), ids, &at_live);
+-            kept_limit(SIZE_MAX);  // (the file's reading may have kept more)
+-        } else {
++            if (got) {
++                took = true;
++                if (keep_on && ((int64_t) live.size() >= o.keep_min || pinned)) {
++                    set_aside(true);
++                } else {
++                    free_all_points();
++                    be.seq_clear(seq);
++                    live.clear();
++                    pinned = false;
++                }
++                adopted = false;
++                try {
++                    take_back(std::move(c));
++                    src = h.where == 1 ? "kept" : "disk";
++                } catch (const std::exception & e) {
++                    say(std::string("maya-qwen4moe: slots: a kept conversation was refused (read from 0): ") +
++                        e.what());
++                }
++                r_live = reach(live, live_positions(), ids, &at_live);
++                kp->limit(SIZE_MAX);  // (the file's reading may have kept more)
++            }
++        }
++        if (!took) {
+             int64_t root_at = 0;
+             for (const point & p : pts) {
+                 root_at = p.root ? std::max(root_at, p.pos) : root_at;
+@@ -555,6 +1663,10 @@ struct convo::impl {
+             free_all_points();
+         }
+         const int64_t reused = (int64_t) live.size();
++        if (std::strcmp(src, "none") == 0 && reused > 0) {
++            src = adopted ? "copy" : "live";
++        }
++        adopted = false;
+ 
+         // len - 1, when the live state ends right there
+         bool have = false;
+@@ -688,256 +1800,97 @@ struct convo::impl {
+     }
+ 
+     // --- the file ----------------------------------------------------------------------------------------------
+-    std::filesystem::path path() const { return std::filesystem::u8path(o.file); }
+-
+-    static void put_conv(std::vector<uint8_t> & body, const kept_conv & c) {
+-        put_u64(body, c.used);
+-        put_u8(body, c.pinned ? 1 : 0);
+-        put_u64(body, (uint64_t) c.hist.size());
+-        for (int32_t t : c.hist) {
+-            put_u32(body, (uint32_t) t);
++    // the live conversation, as a kept one, for the pool's save()
++    void stash() {
++        if (!io || live.empty() || seq < 0 || steer_key != 0 || (kp->o.file.empty() && !kp->disk_on())) {
++            return;
+         }
+-        put_bytes(body, c.state);
+-        put_u32(body, (uint32_t) c.pts.size());
+-        for (const kept_point & k : c.pts) {
+-            put_u64(body, (uint64_t) k.pos);
+-            put_u8(body, k.root ? 1 : 0);
+-            put_bytes(body, k.bytes);
++        kept_conv c;
++        try {
++            c.hist = live;
++            be.seq_write(seq, c.state);
++            for (const point & p : pts) {
++                kept_point k;
++                k.pos  = p.pos;
++                k.root = p.root;
++                be.rp_write(p.id, k.bytes);
++                c.pts.push_back(std::move(k));
++            }
++        } catch (const std::exception & e) {
++            say(std::string("maya-qwen4moe: slots: the live conversation could not be written: ") + e.what());
++            return;
++        }
++        c.used   = ++kp->tick;
++        c.pinned = pinned;  // (PAUSE keep's pin, as the record says; a reader ignores it)
++        if (kp->disk_on()) {
++            kp->put_saved(std::move(c));
++        } else {
++            kp->stashed.push_back(std::move(c));
+         }
+     }
+ 
+     void save() {
+-        if (o.file.empty() || !io) {
++        if ((kp->o.file.empty() && !kp->disk_on()) || !io) {
+             return;
+         }
+         if (steer_key != 0) {  // (a steered conversation is not written: its setting is not recorded in the file)
+             say("maya-qwen4moe: slots: the conversation is steered: nothing is written to the file");
+-            return;
+-        }
+-        std::vector<kept_conv> all;
+-        if (!live.empty() && seq >= 0) {
+-            kept_conv c;
+-            try {
+-                c.hist = live;
+-                be.seq_write(seq, c.state);
+-                for (const point & p : pts) {
+-                    kept_point k;
+-                    k.pos  = p.pos;
+-                    k.root = p.root;
+-                    be.rp_write(p.id, k.bytes);
+-                    c.pts.push_back(std::move(k));
+-                }
+-                c.used   = ++tick;
+-                c.pinned = pinned;  // (PAUSE keep's pin, as the record says; a reader ignores it)
+-                all.push_back(std::move(c));
+-            } catch (const std::exception & e) {
+-                say(std::string("maya-qwen4moe: slots: the live conversation could not be written: ") + e.what());
+-            }
+-        }
+-        std::vector<size_t> order;
+-        for (size_t i = 0; i < kept.size(); ++i) {
+-            order.push_back(i);
+-        }
+-        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return kept[a].used > kept[b].used; });
+-
+-        std::vector<uint8_t> head;
+-        head.insert(head.end(), FILE_MAGIC, FILE_MAGIC + 4);
+-        put_u32(head, FILE_VERSION);
+-        put_u32(head, (uint32_t) o.key.size());
+-        head.insert(head.end(), o.key.begin(), o.key.end());
+-
+-        std::vector<std::vector<uint8_t>> recs;
+-        uint64_t                          total = head.size() + 8;
+-        size_t                            n_tok = 0;
+-        auto                              add   = [&](const kept_conv & c) {
+-            std::vector<uint8_t> body;
+-            put_conv(body, c);
+-            std::vector<uint8_t> r;
+-            put_u64(r, (uint64_t) body.size());
+-            put_u32(r, crc32_of(body.data(), body.size()));
+-            r.insert(r.end(), body.begin(), body.end());
+-            if (r.size() > o.file_bytes || total > o.file_bytes - r.size()) {
+-                say(fmt("maya-qwen4moe: slots: a conversation of %zu tokens (%.1f MiB) is not written: the file "
+-                                                   "would be over its %.0f MiB",
+-                                                   c.hist.size(), mib(r.size()), mib(o.file_bytes)));
+-                return;
+-            }
+-            total += r.size();
+-            n_tok += c.hist.size();
+-            recs.push_back(std::move(r));
+-        };
+-        for (const kept_conv & c : all) {
+-            add(c);
+-        }
+-        for (size_t i : order) {
+-            add(kept[i]);
+-        }
+-        put_u32(head, (uint32_t) recs.size());
+-        put_u32(head, crc32_of(head.data(), head.size()));
+-
+-        const std::filesystem::path p   = path();
+-        std::filesystem::path       tmp = p;
+-        tmp += ".tmp";
+-        std::error_code ec;
+-        {
+-            std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+-            f.write((const char *) head.data(), (std::streamsize) head.size());
+-            for (const auto & r : recs) {
+-                f.write((const char *) r.data(), (std::streamsize) r.size());
+-            }
+-            f.flush();
+-            if (!f) {
+-                f.close();
+-                std::filesystem::remove(tmp, ec);
+-                say("maya-qwen4moe: slots: could not write " + o.file + " (kept conversations not saved)");
++            if (own) {
+                 return;
+             }
+         }
+-        std::filesystem::rename(tmp, p, ec);
+-        if (ec) {
+-            std::error_code ec2;
+-            std::filesystem::remove(tmp, ec2);
+-            say("maya-qwen4moe: slots: could not rename the kept conversations' file to " + o.file + ": " +
+-                ec.message());
+-            return;
+-        }
+-        say(fmt("maya-qwen4moe: slots: wrote %zu conversation%s (%zu tokens, %.1f MiB) to ", recs.size(),
+-                recs.size() == 1 ? "" : "s", n_tok, mib(total)) +
+-            o.file);
++        kp->save_begin();
++        stash();
++        kp->save();
+     }
+ 
+     void load() {
+-        if (o.file.empty() || !io) {
+-            return;
+-        }
+-        const std::filesystem::path p = path();
+-        std::error_code             ec;
+-        std::filesystem::path       tmp = p;
+-        tmp += ".tmp";
+-        std::filesystem::remove(tmp, ec);  // a save cut short (the engine was killed while writing)
+-        if (!std::filesystem::exists(p, ec)) {
+-            return;
+-        }
+-        const uintmax_t size = std::filesystem::file_size(p, ec);
+-        if (ec || size > o.file_bytes || size > (uintmax_t) SIZE_MAX / 2) {
+-            say("maya-qwen4moe: slots: " + o.file + " is not read (its size is unknown or over the cap)");
+-            return;
+-        }
+-        std::vector<uint8_t> buf((size_t) size);
+-        {
+-            std::ifstream f(p, std::ios::binary);
+-            f.read((char *) buf.data(), (std::streamsize) buf.size());
+-            if (!f) {
+-                say("maya-qwen4moe: slots: could not read " + o.file);
+-                return;
+-            }
+-        }
+-        reader   r{buf.data(), buf.size()};
+-        uint32_t n_rec = 0;
+-        try {
+-            const uint8_t * magic = r.take(4);
+-            if (std::memcmp(magic, FILE_MAGIC, 4) != 0) {
+-                throw error("not a kept conversations' file");
+-            }
+-            if (r.u32() != FILE_VERSION) {
+-                throw error("another version of the layout");
+-            }
+-            const uint32_t kl  = r.u32();
+-            const uint8_t * kp = r.take(kl);
+-            n_rec              = r.u32();
+-            const size_t   hn  = (size_t) (r.p - buf.data());
+-            if (r.u32() != crc32_of(buf.data(), hn)) {
+-                throw error("its header is damaged");
++        kp->load([this] { return get_seq(); });
++        live.clear();
++    }
++
++    // Several conversations: the live sequence becomes a copy of what S's reaches of ids
++    int64_t adopt(impl & S, const std::vector<int32_t> & ids) {
++        if (&S == this || S.seq < 0 || S.live.empty() || S.steer_key != steer_key) {
++            return 0;
++        }
++        int64_t       at = -1;
++        const int64_t r  = reach(S.live, S.live_positions(), ids, &at);
++        if (r <= 0) {
++            return 0;
++        }
++        int32_t pid = -1;
++        if (at >= 0) {
++            for (const point & p : S.pts) {
++                if (p.pos == at) {
++                    pid = p.id;
++                }
+             }
+-            if (std::string((const char *) kp, kl) != o.key) {
+-                throw error("another model's, engine's or settings'");
++            if (pid < 0) {
++                return 0;
+             }
+-        } catch (const std::exception & e) {
+-            say("maya-qwen4moe: slots: " + o.file + " is not read: " + e.what());
+-            return;
+         }
+-        size_t taken = 0, refused = 0;
+-        for (uint32_t i = 0; i < n_rec && r.left > 0; ++i) {
+-            kept_conv       c;
+-            uint64_t        len = 0;
+-            uint32_t        crc = 0;
+-            const uint8_t * b   = nullptr;
+-            try {
+-                len = r.u64();
+-                crc = r.u32();
+-                b   = r.take(len);
+-            } catch (const std::exception &) {
+-                ++refused;
+-                say(fmt("maya-qwen4moe: slots: ") + o.file + " is cut short: its other conversations are not read");
+-                break;
+-            }
+-            try {
+-                if (crc32_of(b, (size_t) len) != crc) {
+-                    throw error("damaged (CRC-32)");
+-                }
+-                reader q{b, (size_t) len};
+-                q.u64();
+-                q.u8();
+-                const uint64_t nh = q.u64();
+-                if (nh == 0 || nh > (uint64_t) q.left / 4) {
+-                    throw error("a history of a wrong length");
+-                }
+-                c.hist.resize((size_t) nh);
+-                for (auto & t : c.hist) {
+-                    t = (int32_t) q.u32();
+-                }
+-                const uint64_t sl = q.u64();
+-                const uint8_t * s = q.take(sl);
+-                c.state.assign(s, s + sl);
+-                const uint32_t np = q.u32();
+-                if (np > (uint32_t) std::max(0, o.points_max) + 64u) {
+-                    throw error("too many restore points");
+-                }
+-                for (uint32_t k = 0; k < np; ++k) {
+-                    kept_point kp;
+-                    kp.pos = (int64_t) q.u64();
+-                    kp.root = q.u8() != 0;
+-                    const uint64_t bl = q.u64();
+-                    const uint8_t * bb = q.take(bl);
+-                    kp.bytes.assign(bb, bb + bl);
+-                    if (kp.pos <= 0 || kp.pos > (int64_t) nh) {
+-                        throw error("a restore point past its conversation");
+-                    }
+-                    c.pts.push_back(std::move(kp));
+-                }
+-                if (q.left != 0) {
+-                    throw error("bytes past its end");
+-                }
+-                // what the backend says of the bytes (it checks the model, the geometry and every length)
+-                be.seq_read(get_seq(), c.state.data(), c.state.size());
+-                const int64_t got = be.seq_len(seq);
+-                be.seq_clear(seq);
+-                if (got != (int64_t) nh) {
+-                    throw error("its state and its history differ in length");
+-                }
+-                for (const kept_point & k : c.pts) {
+-                    const restore_point rp = be.rp_read(k.bytes.data(), k.bytes.size());
+-                    be.rp_free(rp.id);
+-                    if (rp.pos != k.pos) {
+-                        throw error("a restore point at another position");
+-                    }
+-                }
+-            } catch (const std::exception & e) {
+-                ++refused;
+-                say(fmt("maya-qwen4moe: slots: conversation %u of ", i + 1) + o.file + " is not read: " + e.what());
+-                continue;
+-            }
+-            c.used   = (uint64_t) (n_rec - i);
+-            c.pinned = false;
+-            kept_b += c.bytes();
+-            kept.push_back(std::move(c));
+-            ++taken;
++        get_seq();
++        const bool keep_on = io && (o.keep_max > 0 || pinned);
++        if (keep_on && ((int64_t) live.size() >= o.keep_min || pinned)) {
++            set_aside(true);
+         }
+-        tick = std::max<uint64_t>(tick, n_rec);
+-        kept_limit(SIZE_MAX, 2);  // all save() wrote: the live conversation, keep_max kept ones and a pinned one
++        free_all_points();
+         live.clear();
+-        say(fmt("maya-qwen4moe: slots: read %zu conversation%s from ", taken, taken == 1 ? "" : "s") + o.file +
+-            (refused ? fmt(" (%zu refused)", refused) : std::string()));
++        pinned = false;
++        try {
++            be.seq_copy(S.seq, seq);
++            if (pid >= 0) {
++                be.seq_restore(seq, pid);
++            }
++        } catch (...) {
++            drop();
++            throw;
++        }
++        live.assign(S.live.begin(), S.live.begin() + (ptrdiff_t) r);
++        adopted = true;
++        say(fmt("maya-qwen4moe: slots: copied %lld tokens of a running conversation's state", (long long) r));
++        return r;
+     }
+ };
+ 
+@@ -977,12 +1930,15 @@ void convo::written(int32_t tok) {
+ 
+ void convo::set_steer(uint32_t key) {
+     impl & P = *p_;
++    // (a shared pool keeps its conversations: they were read without a setting, and a steered conversation never
++    // takes one back)
++    std::vector<kept_conv> & kept = P.kp->kept;
+     if (!P.steer_seen) {
+         P.steer_seen = true;
+         P.steer_key  = key;
+-        if (key != 0 && !P.kept.empty()) {  // (the file keeps no record of a conversation's setting)
+-            while (!P.kept.empty()) {
+-                P.kept_erase(P.kept.size() - 1);
++        if (P.own && key != 0 && !kept.empty()) {  // (the file keeps no record of a conversation's setting)
++            while (!kept.empty()) {
++                P.kp->erase(kept.size() - 1);
+             }
+             P.say("maya-qwen4moe: slots: a steered request: the conversations read from the file are given up");
+         }
+@@ -991,11 +1947,11 @@ void convo::set_steer(uint32_t key) {
+     if (key == P.steer_key) {
+         return;
+     }
+-    const size_t n = P.kept.size();
++    const size_t n = P.own ? kept.size() : 0;
+     P.steer_key    = key;
+     P.drop();
+-    while (!P.kept.empty()) {
+-        P.kept_erase(P.kept.size() - 1);
++    while (P.own && !kept.empty()) {
++        P.kp->erase(kept.size() - 1);
+     }
+     if (n > 0) {
+         P.say("maya-qwen4moe: slots: the steering setting changed: gave up " + std::to_string(n) +
+@@ -1028,11 +1984,40 @@ void convo::save() {
+ }
+ 
+ size_t convo::kept() const {
+-    return p_->kept.size();
++    return p_->kp->kept.size();
+ }
+ 
+ uint64_t convo::kept_bytes() const {
+-    return p_->kept_b;
++    return p_->kp->kept_b;
++}
++
++int64_t convo::reach(const std::vector<int32_t> & ids, int64_t * at_point) const {
++    int64_t at = -1;
++    const int64_t r = p_->reach(p_->live, p_->live_positions(), ids, &at);
++    if (at_point) {
++        *at_point = at;
++    }
++    return r;
++}
++
++uint32_t convo::steer() const {
++    return p_->steer_key;
++}
++
++int64_t convo::adopt(convo & src, const std::vector<int32_t> & ids) {
++    return p_->adopt(*src.p_, ids);
++}
++
++void convo::stash() {
++    try {
++        p_->stash();
++    } catch (const std::exception & e) {
++        p_->say(std::string("maya-qwen4moe: slots: the live conversation was not stashed: ") + e.what());
++    }
++}
++
++const char * convo::source() const {
++    return p_->src;
+ }
+ 
+ std::vector<int64_t> convo::point_positions() const {
+diff --git a/src/qwen4moe/q4_convo.h b/src/qwen4moe/q4_convo.h
+index f77e52b..5da642e 100644
+--- a/src/qwen4moe/q4_convo.h
++++ b/src/qwen4moe/q4_convo.h
+@@ -22,6 +22,11 @@
+ //   `file` under a temporary name, then renames it; load() reads them back as kept ones. Its layout (STATE.md section
+ //   4): a header with the identity `key` (engine version, model file, K/V type, MTP), then one record per
+ //   conversation with its own CRC-32. A file or record that fails a check is skipped (said in the log), never trusted.
++//   THE POOL. The conversations set aside live in a convo_pool: a convo's own, or one several convos share (the
++//   engine's conversations at once: a conversation set aside by one is taken back by any). With a disk tier (`dir`),
++//   one the RAM limits give up is written to a file of its own there instead (the file's layout with one record, by
++//   a thread of the pool's, so the worker does not wait for the disk), and a prompt that goes on from it further than
++//   anything in RAM reads it back. save() then writes the live and the kept ones there, and load() finds them again.
+ //
+ // One thread drives it (the engine's worker), as the backend.
+ 
+@@ -37,6 +42,8 @@
+ 
+ namespace q4 {
+ 
++class convo_pool;
++
+ struct convo_options {
+     int      points_max    = 8;           // restore points of the live conversation (0: none)
+     uint64_t points_bytes  = UINT64_MAX;  // what they may hold together (0: none)
+@@ -49,6 +56,11 @@ struct convo_options {
+     std::string file;                     // the kept conversations' file ("" : none)
+     std::string key;                      // the identity a file must carry
+     uint64_t file_bytes    = UINT64_MAX;  // the most the file may hold
++    std::string dir;                      // the disk tier of the kept conversations ("": none)
++    uint64_t dir_bytes     = UINT64_MAX;  // the most its files may hold together
++    int64_t  dir_min       = 0;           // the shortest conversation written there (inputs)
++    // the conversations set aside, shared with other convos; null: the convo's own, made from the options above
++    std::shared_ptr<convo_pool> pool;
+ };
+ 
+ // The server's restore positions for one prompt (7.4); -1: none.
+@@ -98,6 +110,20 @@ class convo {
+     void load();
+     void save();
+ 
++    // The longest usable prefix of ids (shorter than them) the live sequence and its points reach; *at_point: the
++    // position of the point it goes on from (-1: the live sequence as it is). Changes nothing.
++    int64_t reach(const std::vector<int32_t> & ids, int64_t * at_point = nullptr) const;
++    // The steering setting the conversation was last read with (set_steer; 0: none).
++    uint32_t steer() const;
++    // Several conversations: the live sequence becomes a copy of what `src`'s reaches of ids (its sequence copied,
++    // then cut back to the point), its own live conversation set aside first as prepare() would set it aside. Only
++    // between steps, with src's setting the same as this one's. Returns the inputs it holds now (0: nothing copied).
++    int64_t adopt(convo & src, const std::vector<int32_t> & ids);
++    // The live conversation, as a kept one, for the pool's save() (with a shared pool: every convo's, at the end).
++    void stash();
++    // Where the last prepare() went on from: "live", "copy" (what adopt() copied), "kept", "disk" or "none".
++    const char * source() const;
++
+     // For the tests and the log.
+     size_t                kept() const;
+     uint64_t              kept_bytes() const;
+@@ -110,6 +136,39 @@ class convo {
+     std::unique_ptr<impl> p_;
+ };
+ 
++// The conversations set aside (see THE POOL above). One thread drives it, the convos' (the engine's worker); its
++// own thread only writes and removes the disk tier's files.
++class convo_pool {
++  public:
++    convo_pool(backend & be, const convo_options & o, convo::log_fn log);
++    ~convo_pool();
++
++    convo_pool(const convo_pool &)             = delete;
++    convo_pool & operator=(const convo_pool &) = delete;
++
++    // The longest prefix of ids (shorter than them) a conversation set aside reaches, in RAM or on the disk.
++    int64_t reach(const std::vector<int32_t> & ids) const;
++    // The end, in three steps: save_begin() (the disk tier: the kept conversations go to it, the least recently used
++    // first), convo::stash() of each live conversation (the disk tier: each goes to it at once, so no more than the
++    // writer's queue is held in RAM; else held for the file, the last stashed written first), save() (the disk tier:
++    // waits for the writes; else the file). Never throw.
++    void save_begin();
++    void save();
++    // Waits until every file write and removal asked for is done (the tests, save()).
++    void wait_disk();
++
++    size_t   size() const;        // in RAM
++    uint64_t bytes() const;
++    size_t   on_disk() const;     // on the disk (written, or being written)
++    uint64_t disk_bytes() const;
++
++    struct impl;
++
++  private:
++    friend class convo;
++    std::unique_ptr<impl> p_;
++};
++
+ // CRC-32 (IEEE 802.3, reflected, as zlib's crc32), for the file's records.
+ uint32_t crc32_of(const uint8_t * data, size_t n, uint32_t crc = 0);
+ 
+diff --git a/src/qwen4moe/q4_main.cpp b/src/qwen4moe/q4_main.cpp
+index 2e4e9c4..ea20768 100644
+--- a/src/qwen4moe/q4_main.cpp
++++ b/src/qwen4moe/q4_main.cpp
+@@ -421,7 +421,11 @@ const char * const USAGE =
+     "writes no line for that long ends the engine, issue #29, exit code 4; default 1800, 0: off); --parallel's turns:\n"
+     "MAYA_Q4_DECODE_SHARE (while prompts are read, the percent of each turn the running conversations decode in,\n"
+     "0..90, default 0: one batched step a turn), MAYA_Q4_PREFILL_ORDER (all: a chunk of every prompt a turn, the\n"
+-    "default; shortest: one prompt's chunk a turn, the fewest inputs left first)\n";
++    "default; shortest: one prompt's chunk a turn, the fewest inputs left first), MAYA_Q4_SHARED_KEEP (1: one pool of\n"
++    "kept conversations for every conversation), MAYA_Q4_SLOT_COPY (1: a request starts from a copy of a running\n"
++    "conversation's state that goes MAYA_Q4_SLOT_COPY_MIN tokens further, default 8192); the kept conversations'\n"
++    "disk tier: MAYA_Q4_SLOT_DIR (a folder; unset: none), MAYA_Q4_SLOT_DIR_MIB (its cap, default 65536),\n"
++    "MAYA_Q4_SLOT_DIR_MIN (the shortest written there, tokens, default 16384)\n";
+ 
+ bool to_int(const std::string & s, int64_t lo, int64_t hi, int64_t & v) {
+     if (s.empty()) {
+@@ -1435,6 +1439,13 @@ int run(int argc, char ** argv) {
+         say("maya-qwen4moe: WARNING - MAYA_Q4_PREFILL_ORDER=" + order + " is not all or shortest; using all");
+     }
+     const bool    pp_one    = order == "shortest";
++    const bool    shared_kp = env_i64("MAYA_Q4_SHARED_KEEP", 0, 1, 0) == 1;
++    const bool    slot_copy = env_i64("MAYA_Q4_SLOT_COPY", 0, 1, 0) == 1;
++    const int64_t copy_min  = env_i64("MAYA_Q4_SLOT_COPY_MIN", 1, INT32_MAX, 8192);
++    const char *  dir_env   = std::getenv("MAYA_Q4_SLOT_DIR");
++    const std::string keep_dir = dir_env && *dir_env ? std::string(dir_env) : std::string();
++    const int64_t dir_mib   = env_i64("MAYA_Q4_SLOT_DIR_MIB", 1, INT64_C(1) << 40, 65536);
++    const int64_t dir_min   = env_i64("MAYA_Q4_SLOT_DIR_MIN", 1, INT32_MAX, 16384);
+     bool          mib_given = false;
+     const int64_t mib_env   = env_i64("MAYA_Q4_SNAPSHOT_MIB", 0, INT64_C(1) << 40, 0, &mib_given, "the default");
+     if (!a.profile.empty()) {
+@@ -1779,7 +1790,7 @@ int run(int argc, char ** argv) {
+         say(strf("maya-qwen4moe: env MAYA_Q4_SLOT_KEEP=1 MAYA_Q4_SLOT_CAP=%d MAYA_Q4_SLOT_MIN=%lld MAYA_Q4_SLOT_MIB=%lld "
+                  "MAYA_Q4_SLOT_FILE_MIB=%lld (kept conversations: at most %d besides the live one, from %lld tokens; "
+                  "written at QUIT to ", keep_cap, (long long) keep_min, (long long) keep_mib, (long long) file_mib,
+-                 keep_cap, (long long) keep_min) + keep_file + ")");
++                 keep_cap, (long long) keep_min) + (keep_dir.empty() ? keep_file : "MAYA_Q4_SLOT_DIR") + ")");
+     } else {
+         say("maya-qwen4moe: env MAYA_Q4_SLOT_KEEP=0 (no kept conversations but a PAUSE keep's; 1 keeps them, also "
+             "across starts)");
+@@ -1789,6 +1800,19 @@ int run(int argc, char ** argv) {
+                  "running conversations decode %d%% of each turn's time%s; a turn reads %s)", dec_share,
+                  pp_one ? "shortest" : "all", dec_share, dec_share ? "" : ": one batched step a turn",
+                  pp_one ? "one prompt's chunk, the fewest inputs left first" : "a chunk of every prompt in flight"));
++        say(strf("maya-qwen4moe: env MAYA_Q4_SHARED_KEEP=%d MAYA_Q4_SLOT_COPY=%d MAYA_Q4_SLOT_COPY_MIN=%lld (%s; %s)",
++                 shared_kp ? 1 : 0, slot_copy ? 1 : 0, (long long) copy_min,
++                 shared_kp ? "one pool of kept conversations for every conversation" : "each conversation keeps its own",
++                 slot_copy ? "a request starts from a copy of a running conversation's state that goes further"
++                           : "no copies of a running conversation's state"));
++    }
++    if (keep_on && !keep_dir.empty()) {
++        say(strf("maya-qwen4moe: env MAYA_Q4_SLOT_DIR_MIB=%lld MAYA_Q4_SLOT_DIR_MIN=%lld (kept conversations of %lld "
++                 "tokens and more that RAM gives up, and every one at QUIT, go to the disk, %lld MiB at most: ",
++                 (long long) dir_mib, (long long) dir_min, (long long) dir_min, (long long) dir_mib) + keep_dir + ")");
++    } else if (!keep_dir.empty()) {
++        say("maya-qwen4moe: MAYA_Q4_SLOT_DIR=" + keep_dir + " is not used: kept conversations are off "
++            "(MAYA_Q4_SLOT_KEEP=1)");
+     }
+     say(strf("maya-qwen4moe: env MAYA_Q4_WATCHDOG_S=%lld (%s)", (long long) watchdog,
+              watchdog ? "a request that writes no line for that long ends the engine, issue #29" : "no watchdog"));
+@@ -1824,6 +1848,9 @@ int run(int argc, char ** argv) {
+     so.no_reuse         = no_reuse;
+     so.decode_share     = dec_share;
+     so.prefill_one      = pp_one;
++    so.shared_keep      = shared_kp && a.parallel > 1;
++    so.slot_copy        = slot_copy && a.parallel > 1;
++    so.slot_copy_min    = copy_min;
+     so.watchdog_s       = (double) watchdog;
+     for (size_t i = 0; i < vf.tokens.size(); ++i) {
+         if (vf.tokens[i] == "<|im_start|>") {
+@@ -1839,6 +1866,9 @@ int run(int argc, char ** argv) {
+         so.keep_bytes      = keep_mib > 0 ? (uint64_t) keep_mib << 20 : UINT64_MAX;
+         so.keep_file       = keep_file;
+         so.keep_file_bytes = (uint64_t) file_mib << 20;
++        so.keep_dir        = keep_dir;
++        so.keep_dir_bytes  = (uint64_t) dir_mib << 20;
++        so.keep_dir_min    = dir_min;
+         // the identity a file must carry: the engine, the model file (name, size, a fingerprint of its bytes), the
+         // state's layout
+         std::string mtp_key = bi.mtp ? "1" : "0";
+diff --git a/src/qwen4moe/q4_serve.cpp b/src/qwen4moe/q4_serve.cpp
+index d94225a..5849e57 100644
+--- a/src/qwen4moe/q4_serve.cpp
++++ b/src/qwen4moe/q4_serve.cpp
+@@ -1378,6 +1378,7 @@ struct serve_session::impl {
+     };
+     int                                 n_par = 1;  // conversations at once (1: the path above)
+     std::vector<std::unique_ptr<mslot>> slots;
++    std::shared_ptr<convo_pool>         pool_;      // the kept conversations every slot shares (shared_keep)
+     uint64_t                            use_clock = 0;
+ 
+     // the watchdog (1.6): the last progress (steady-clock ns), the request it watches (< 0: none), writes under way
+@@ -1429,12 +1430,19 @@ struct serve_session::impl {
+                                  bi.n_seq_max, bi.n_seq_max == 1 ? "" : "s"));
+             }
+             n_par = o.parallel;
++            if (o.shared_keep) {
++                pool_ = std::make_shared<convo_pool>(be, convo_options_of(opt, true),
++                                                     [this](const std::string & x) { say(x); });
++            }
+             for (int i = 0; i < n_par; ++i) {
+                 slots.emplace_back(new mslot());
+                 mslot & s = *slots.back();
+                 s.smp.reset(new sampler((int32_t) std::max<uint32_t>(1, n_vocab)));
+                 // the first conversation keeps the conversations set aside in the file; the others in RAM only
+-                s.cv.reset(new convo(be, convo_options_of(opt, i == 0), [this](const std::string & x) { say(x); }));
++                // (shared_keep: one pool for all, which holds the file)
++                convo_options co = convo_options_of(opt, !pool_ && i == 0);
++                co.pool          = pool_;
++                s.cv.reset(new convo(be, co, [this](const std::string & x) { say(x); }));
+                 s.end_mask = end_mask;
+                 s.logits.reserve(n_vocab);
+                 s.used = ++use_clock;
+@@ -1443,7 +1451,12 @@ struct serve_session::impl {
+             say(strf("maya-qwen4moe: %d conversations at once (--parallel): a GEN carries rid=<id>, its lines are tagged "
+                      "with it; STOP <rid> / PAUSE <rid> end that one, a bare STOP / WRAP every one",
+                      n_par));
+-            if (!opt.keep_file.empty()) {
++            if (pool_) {
++                say(strf("maya-qwen4moe: the %d conversations share their kept conversations%s", n_par,
++                         opt.slot_copy ? strf("; a request starts from a copy of a running conversation's state "
++                                              "when it goes %lld tokens further", (long long) opt.slot_copy_min).c_str()
++                                       : ""));
++            } else if (!opt.keep_file.empty()) {
+                 say(strf("maya-qwen4moe: kept conversations are written to %s from the first conversation's state; the "
+                          "others keep theirs in RAM", opt.keep_file.c_str()));
+             }
+@@ -1463,6 +1476,9 @@ struct serve_session::impl {
+         c.file          = keep_file ? o.keep_file : std::string();
+         c.key           = keep_file ? o.keep_key : std::string();
+         c.file_bytes    = o.keep_file_bytes;
++        c.dir           = keep_file ? o.keep_dir : std::string();
++        c.dir_bytes     = o.keep_dir_bytes;
++        c.dir_min       = o.keep_dir_min;
+         return c;
+     }
+ 
+@@ -1546,7 +1562,9 @@ struct serve_session::impl {
+         // with several conversations every slot owns its own state, so the kept ones are the slots' (the single
+         // conversation's `cv` is not used then: n_par > 1 has every slot its own)
+         uint64_t kept = 0;
+-        if (n_par > 1) {
++        if (pool_) {
++            kept = pool_->bytes();
++        } else if (n_par > 1) {
+             for (const auto & sp : slots) {
+                 kept += sp->cv->kept_bytes();
+             }
+@@ -2033,10 +2051,10 @@ struct serve_session::impl {
+                         (unsigned long long) dst.appends);
+         }
+         say(strf("qwen4moe serve: prompt %lld tokens (%lld reused) in %s ms, %s tok/s; decode %lld tokens in %s ms, "
+-                 "%s tok/s; %s", (long long) n, (long long) reused, num(prompt_ms, 1).c_str(),
++                 "%s tok/s; %s; reused from %s", (long long) n, (long long) reused, num(prompt_ms, 1).c_str(),
+                  num(prompt_ms > 0.0 ? (double) read * 1000.0 / prompt_ms : 0.0, 1).c_str(), (long long) n_gen,
+                  num(decode_ms, 1).c_str(), num(decode_ms > 0.0 ? (double) n_gen * 1000.0 / decode_ms : 0.0, 1).c_str(),
+-                 fin.c_str()));
++                 fin.c_str(), cv.source()));
+         std::string tail;
+         if (!err.empty()) {
+             say("maya-qwen4moe: error: " + one_line(err));
+@@ -2096,6 +2114,78 @@ struct serve_session::impl {
+         return best;
+     }
+ 
++    // The conversation to take a request when the kept conversations are shared or copies are on: the free one whose
++    // own state goes furthest into the prompt, unless the shared ones or a running conversation's go further - then
++    // the free one whose state is worth least (empty, else the least recently used), where prepare() takes the shared
++    // one back, or where the running one's is copied (*src) when it goes slot_copy_min tokens further than the rest
++    mslot * pick_slot(const std::vector<int32_t> & ids, uint32_t key, bool reuse, mslot ** src) {
++        *src            = nullptr;
++        mslot * best    = nullptr;
++        mslot * cheap   = nullptr;
++        int64_t best_r  = 0;
++        for (auto & sp : slots) {
++            mslot & s = *sp;
++            if (s.rid >= 0) {
++                continue;
++            }
++            const int64_t r = reuse && s.cv->steer() == key ? s.cv->reach(ids) : 0;
++            if (best == nullptr || r > best_r || (r == best_r && s.used < best->used)) {
++                best   = &s;
++                best_r = r;
++            }
++            const bool empty = s.cv->live().empty();
++            if (cheap == nullptr || (empty && !cheap->cv->live().empty()) ||
++                (empty == cheap->cv->live().empty() && s.used < cheap->used)) {
++                cheap = &s;
++            }
++        }
++        if (best == nullptr || !reuse) {
++            return best;
++        }
++        const int64_t pool_r = pool_ && key == 0 ? pool_->reach(ids) : 0;
++        mslot *       run    = nullptr;
++        int64_t       run_r  = 0;
++        if (opt.slot_copy) {
++            for (auto & sp : slots) {
++                mslot & s = *sp;
++                if (s.rid < 0 || s.cv->steer() != key || !s.picture_sig.empty()) {
++                    continue;
++                }
++                const int64_t r = s.cv->reach(ids);
++                if (r > run_r) {
++                    run   = &s;
++                    run_r = r;
++                }
++            }
++        }
++        if (run != nullptr && run_r - std::max(best_r, pool_r) >= std::max<int64_t>(1, opt.slot_copy_min)) {
++            *src = run;
++            return cheap;
++        }
++        return pool_r > best_r ? cheap : best;
++    }
++
++    // The conversations whose request was asked to end (STOP, PAUSE, the end of input): ended now, before a new
++    // request takes a conversation, so one that comes with the STOP (a client that cancels and asks again) finds
++    // their state free
++    void reap_halted() {
++        for (auto & sp : slots) {
++            mslot & s = *sp;
++            if (s.rid < 0) {
++                continue;
++            }
++            const halt h = halted_rid(s.rid);
++            if (h != halt::none) {
++                if (s.ph == mslot::ph::prompt) {
++                    s.prompt_ms = ms_between(s.t0, clk::now());
++                }
++                s.stopped_by = h;
++                s.finish     = "cancel";
++                slot_end(s);
++            }
++        }
++    }
++
+     // The halt this conversation has been asked for: QUIT and the end of input concern every one (5.1)
+     halt halted_rid(int64_t rid) {
+         const int how = ch->ending.load();
+@@ -2169,10 +2259,11 @@ struct serve_session::impl {
+             fin += strf(" (%s)", halt_name(s.stopped_by));
+         }
+         say(strf("qwen4moe serve: prompt %lld tokens (%lld reused) in %s ms, %s tok/s; decode %lld tokens in %s ms, "
+-                 "%s tok/s; %s", (long long) s.n, (long long) s.reused, num(s.prompt_ms, 1).c_str(),
++                 "%s tok/s; %s; reused from %s", (long long) s.n, (long long) s.reused, num(s.prompt_ms, 1).c_str(),
+                  num(s.prompt_ms > 0.0 ? (double) s.read * 1000.0 / s.prompt_ms : 0.0, 1).c_str(),
+                  (long long) s.n_gen, num(s.decode_ms, 1).c_str(),
+-                 num(s.decode_ms > 0.0 ? (double) s.n_gen * 1000.0 / s.decode_ms : 0.0, 1).c_str(), fin.c_str()));
++                 num(s.decode_ms > 0.0 ? (double) s.n_gen * 1000.0 / s.decode_ms : 0.0, 1).c_str(), fin.c_str(),
++                 s.prepared ? s.cv->source() : "none"));
+         const backend_counters c1 = be.counters();
+         std::string            tail;
+         if (!s.err.empty()) {
+@@ -2544,7 +2635,14 @@ struct serve_session::impl {
+             emit(strf("ERR %lld %s\n", (long long) rid, msg.c_str()));
+             return;
+         }
+-        mslot * sp = slot_for(tmp.ids);
++        const bool     smart = pool_ || opt.slot_copy;
++        const uint32_t key   = ((opt.cvec_loaded && tmp.cvec) ? 1u : 0u) |
++                             ((opt.ablate_loaded && (tmp.has_ablate ? tmp.ablate : opt.ablate_default)) ? 2u : 0u);
++        mslot * src = nullptr;
++        if (smart) {
++            reap_halted();
++        }
++        mslot * sp = smart ? pick_slot(tmp.ids, key, !(opt.no_reuse || tmp.cold), &src) : slot_for(tmp.ids);
+         if (sp == nullptr) {
+             refuse_rid(rid, strf("all %d conversation states are busy", n_par), tmp.n_ids);
+             return;
+@@ -2627,6 +2725,17 @@ struct serve_session::impl {
+         s.passed  = 0;
+         s.ph      = mslot::ph::prompt;
+         s.used    = ++use_clock;
++        // a running conversation's state that goes further than anything else: copied here (adopt), between steps
++        if (src != nullptr && !s.plan.has_pictures()) {
++            try {
++                s.cv->set_steer(key);
++                if (s.cv->adopt(*src->cv, s.r.ids) > 0) {
++                    s.picture_sig = src->picture_sig;
++                }
++            } catch (const std::exception & e) {
++                say(std::string("maya-qwen4moe: slots: a running conversation's state was not copied: ") + e.what());
++            }
++        }
+     }
+ 
+     // The worker with several conversations: the lines that wait, then a turn
+@@ -2735,7 +2844,18 @@ int serve_session::run() {
+     }
+     wd_end();
+     // QUIT, the end of input or a closed output: what is kept goes to its file (7.3)
+-    if (P.n_par > 1) {
++    if (P.n_par > 1 && P.pool_) {
++        std::vector<impl::mslot *> by_use;  // (every conversation's live one, the least recently used first)
++        for (auto & sp : P.slots) {
++            by_use.push_back(sp.get());
++        }
++        std::sort(by_use.begin(), by_use.end(), [](const impl::mslot * a, const impl::mslot * b) { return a->used < b->used; });
++        P.pool_->save_begin();
++        for (impl::mslot * s : by_use) {
++            s->cv->stash();
++        }
++        P.pool_->save();
++    } else if (P.n_par > 1) {
+         P.slots[0]->cv->save();
+     } else {
+         P.cv.save();
+diff --git a/src/qwen4moe/q4_serve.h b/src/qwen4moe/q4_serve.h
+index 2e875db..b1568a2 100644
+--- a/src/qwen4moe/q4_serve.h
++++ b/src/qwen4moe/q4_serve.h
+@@ -125,6 +125,15 @@ struct serve_options {
+     std::string          keep_file;              // where they are written at the end and read at the start ("": none)
+     std::string          keep_key;               // the identity that file must carry (engine, model, settings)
+     uint64_t             keep_file_bytes = UINT64_MAX;  // the most that file may hold
++    std::string          keep_dir;               // the kept conversations' disk tier ("": none; q4_convo.h)
++    uint64_t             keep_dir_bytes = UINT64_MAX;  // the most its files may hold together
++    int64_t              keep_dir_min   = 16384;  // the shortest conversation written there (tokens)
++    // --parallel: one pool of kept conversations for every conversation (one set aside by any is taken back by any;
++    // keep_file and keep_dir hold them all), and a request whose prompt a running conversation's state goes
++    // slot_copy_min tokens further into than anything else starts from a copy of that state
++    bool                 shared_keep    = false;
++    bool                 slot_copy      = false;
++    int64_t              slot_copy_min  = 8192;
+     bool                 no_reuse       = false;  // every prompt is read from 0 (MAYA_Q4_NO_REUSE: cold measurements;
+                                                  // state, restore points and kept conversations are still kept)
+     int                  logprobs_max   = 20;    // INFO logprobs: the most LP alternatives (0: no LP lines, a
+diff --git a/tests/qwen4moe/test_convo.cpp b/tests/qwen4moe/test_convo.cpp
+index 21dab66..afbace6 100644
+--- a/tests/qwen4moe/test_convo.cpp
++++ b/tests/qwen4moe/test_convo.cpp
+@@ -810,6 +810,365 @@ void test_cold() {
+ 
+ }  // namespace
+ 
++// --- the CRC-32 (slicing by eight): zlib's values, in one call or in parts ------------------------------------------
++void test_crc() {
++    const char * nine = "123456789";
++    CHECKF(q4::crc32_of((const uint8_t *) nine, 9) == 0xCBF43926u, "crc32(123456789) = %08x",
++           q4::crc32_of((const uint8_t *) nine, 9));
++    CHECK(q4::crc32_of(nullptr, 0) == 0);
++    std::vector<uint8_t> b(100003);
++    for (size_t i = 0; i < b.size(); ++i) {
++        b[i] = (uint8_t) (q4test::splitmix(i) >> 13);
++    }
++    uint32_t one = 0xFFFFFFFFu;  // one byte at a time, as the layout says
++    for (uint8_t x : b) {
++        one ^= x;
++        for (int k = 0; k < 8; ++k) {
++            one = (one & 1u) ? 0xEDB88320u ^ (one >> 1) : one >> 1;
++        }
++    }
++    one = ~one;
++    CHECKF(q4::crc32_of(b.data(), b.size()) == one, "crc32 of 100003 bytes: %08x, wanted %08x",
++           q4::crc32_of(b.data(), b.size()), one);
++    for (size_t cut : {(size_t) 1, (size_t) 7, (size_t) 8, (size_t) 4097, (size_t) 99999}) {
++        const uint32_t a = q4::crc32_of(b.data(), cut);
++        CHECKF(q4::crc32_of(b.data() + cut, b.size() - cut, a) == one, "crc32 in two parts at %zu", cut);
++    }
++}
++
++// --- one pool of kept conversations for two convos (--parallel's shared_keep) ---------------------------------------
++void test_shared_pool() {
++    fake_backend::options bo;
++    bo.n_vocab   = V;
++    bo.n_seq_max = 2;
++    fake_backend             be(bo);
++    std::vector<std::string> log;
++    q4::convo_options        o = keep_opts();
++    o.pool                     = std::make_shared<q4::convo_pool>(be, keep_opts(), into(log));
++    q4::convo a(be, o, into(log)), b(be, o, into(log));
++
++    const ids_t sys    = cat({TURN}, run_of(80, 30));
++    const ids_t parent = cat(sys, cat({TURN}, run_of(81, 40)));
++    const ids_t other  = cat({TURN}, run_of(82, 25));
++    answer      x      = ask(be, a, parent, 6);
++    consistent(be, a, parent, x, "parent");
++    answer y = ask(be, a, other, 4);  // the parent is set aside, in the pool both share
++    consistent(be, a, other, y, "other");
++    CHECK(a.kept() == 1 && b.kept() == 1);
++    CHECK(a.kept_bytes() == b.kept_bytes() && a.kept_bytes() == o.pool->bytes());
++    CHECK(o.pool->reach(cat(cat(parent, head(x.T, 5)), {TURN})) == (int64_t) parent.size() + 5);  // (shorter than ids)
++
++    // its next turn comes to the other convo: taken back there
++    const ids_t parent2 = cat(cat(parent, head(x.T, 5)), cat({TURN}, run_of(83, 7)));
++    const int64_t c0    = be.computed;
++    answer        z     = ask(be, b, parent2, 4);
++    CHECKF(z.reused == (int64_t) parent.size() + 5, "the parent reused %lld in the other convo", (long long) z.reused);
++    CHECK(be.computed - c0 == (int64_t) parent2.size() - z.reused + 3);
++    CHECKF(std::string(b.source()) == "kept", "went on from %s", b.source());
++    consistent(be, b, parent2, z, "parent in the other convo");
++    CHECK(a.kept() == 0 && b.kept() == 0 && o.pool->bytes() == 0);
++    // and the first convo goes on with its own
++    answer w = ask(be, a, cat(cat(other, head(y.T, 3)), run_of(84, 5)), 3);
++    CHECKF(std::string(a.source()) == "live", "went on from %s", a.source());
++    CHECK(w.reused == (int64_t) other.size() + 3);
++
++    // a steering change in one convo keeps the shared pool (the pool holds unsteered conversations only)
++    ask(be, b, cat({TURN}, run_of(85, 20)), 3);  // (parent2 set aside)
++    const size_t kept0 = o.pool->size();
++    CHECK(kept0 >= 1);
++    a.set_steer(1);
++    a.set_steer(2);
++    CHECK(o.pool->size() == kept0);
++    answer s = ask(be, a, cat(parent2, head(z.T, 2)), 2);
++    CHECKF(s.reused == 0, "a steered request took a kept conversation back (%lld)", (long long) s.reused);
++}
++
++// --- adopt: a copy of a running conversation's state, cut back to a point -------------------------------------------
++void test_adopt() {
++    fake_backend::options bo;
++    bo.n_vocab   = V;
++    bo.n_seq_max = 3;
++    fake_backend      be(bo);
++    q4::convo_options o = keep_opts();
++    o.every             = 16;
++    q4::convo a(be, o, quiet()), b(be, o, quiet()), c(be, o, quiet());
++
++    const ids_t p = cat(cat({TURN}, run_of(90, 30)), cat({TURN}, run_of(91, 60)));
++    answer      x = ask(be, a, p, 5);
++    consistent(be, a, p, x, "source");
++    const ids_t a_live = a.live();
++
++    // all of it: the next turn while the source still holds its state
++    const ids_t q    = cat(cat(p, head(x.T, 4)), run_of(92, 6));
++    int64_t     at   = -2;
++    const int64_t r  = a.reach(q, &at);
++    CHECK(r == (int64_t) p.size() + 4 && at == -1);
++    CHECK(b.adopt(a, q) == r);
++    CHECK(be.tokens(b.seq()) == head(q, (size_t) r));
++    const int64_t c0 = be.computed;
++    answer        y  = ask(be, b, q, 4);
++    CHECKF(y.reused == r, "the copy reused %lld of %lld", (long long) y.reused, (long long) r);
++    CHECK(be.computed - c0 == (int64_t) q.size() - r + 3);
++    CHECKF(std::string(b.source()) == "copy", "went on from %s", b.source());
++    consistent(be, b, q, y, "copy");
++    CHECK(a.live() == a_live && be.tokens(a.seq()) == a_live);  // (the source is untouched)
++
++    // part of it: the prompt leaves the source inside its history, the copy is cut back to a point (a stale one
++    // throws in the fake backend)
++    const ids_t q2 = cat(head(p, 70), run_of(93, 9));
++    const int64_t r2 = a.reach(q2, &at);
++    CHECKF(r2 > 31 && r2 <= 70 && at == r2, "reach %lld at %lld", (long long) r2, (long long) at);
++    CHECK(c.adopt(a, q2) == r2);
++    answer z = ask(be, c, q2, 3);
++    CHECK(z.reused == r2);
++    consistent(be, c, q2, z, "copy cut back");
++
++    // the source goes on as before
++    answer w = ask(be, a, q, 3);
++    CHECK(w.reused == (int64_t) p.size() + 4);
++    consistent(be, a, q, w, "source again");
++
++    // nothing to copy: another prompt, another steering setting, itself
++    CHECK(b.adopt(a, cat({TURN}, run_of(94, 10))) == 0);
++    c.set_steer(0);
++    a.set_steer(0);
++    c.set_steer(1);
++    CHECK(c.adopt(a, q) == 0);
++    CHECK(a.adopt(a, q) == 0);
++}
++
++// --- the disk tier: conversations RAM gives up go to files, are read back, survive a restart -----------------------
++void test_disk() {
++    fake_backend::options bo;
++    bo.n_vocab   = V;
++    bo.n_seq_max = 2;
++    const std::filesystem::path dir = scratch() / "disk";
++    std::error_code             ec;
++    std::filesystem::remove_all(dir, ec);
++    auto n_files = [&] {
++        size_t n = 0;
++        for (const auto & e : std::filesystem::directory_iterator(dir, ec)) {
++            n += e.path().extension() == ".q4conv";
++        }
++        return n;
++    };
++    q4::convo_options o = keep_opts();
++    o.keep_max          = 1;
++    o.key               = "test disk";
++    o.dir               = dir.string();
++    o.dir_min           = 10;
++
++    std::vector<ids_t>  ps;
++    std::vector<answer> as;
++    {
++        fake_backend             be(bo);
++        std::vector<std::string> log;
++        q4::convo_options        oo = o;
++        oo.pool                     = std::make_shared<q4::convo_pool>(be, o, into(log));
++        q4::convo cv(be, oo, into(log));
++        for (uint64_t k = 0; k < 5; ++k) {
++            ps.push_back(cat({TURN}, run_of(100 + k, 30 + 5 * k)));
++            as.push_back(ask(be, cv, ps.back(), 4));
++            consistent(be, cv, ps.back(), as.back(), "disk many");
++        }
++        oo.pool->wait_disk();
++        // live: the 5th; RAM: the 4th; the disk: the first three
++        CHECKF(oo.pool->size() == 1 && oo.pool->on_disk() == 3, "%zu in RAM, %zu on the disk", oo.pool->size(),
++               oo.pool->on_disk());
++        CHECK(n_files() == 3);
++        CHECK(has_line(log, "to the disk"));
++
++        // the first one's next turn: read from its file
++        const ids_t next = cat(cat(ps[0], head(as[0].T, 3)), run_of(110, 4));
++        const int64_t c0 = be.computed;
++        answer        x  = ask(be, cv, next, 3);
++        CHECKF(x.reused == (int64_t) ps[0].size() + 3, "reused %lld from the disk", (long long) x.reused);
++        CHECK(be.computed - c0 == (int64_t) next.size() - x.reused + 2);
++        CHECKF(std::string(cv.source()) == "disk", "went on from %s", cv.source());
++        CHECK(has_line(log, "from the disk in"));
++        consistent(be, cv, next, x, "from the disk");
++        ps[0] = next;
++        as[0] = x;
++
++        // the end: the live and the kept ones go to the disk too; the file of a conversation that goes on from
++        // another's replaces it
++        cv.save();
++        CHECKF(oo.pool->on_disk() == 5, "%zu on the disk after save", oo.pool->on_disk());
++        CHECK(n_files() == 5);
++    }
++    {
++        // a restart: the files are found again, and a next turn is read from one
++        fake_backend             be(bo);
++        std::vector<std::string> log;
++        q4::convo_options        oo = o;
++        oo.pool                     = std::make_shared<q4::convo_pool>(be, o, into(log));
++        q4::convo cv(be, oo, into(log));
++        cv.load();
++        CHECKF(oo.pool->on_disk() == 5, "%zu found on the disk", oo.pool->on_disk());
++        CHECK(has_line(log, "5 conversations"));
++        for (size_t k : {(size_t) 2, (size_t) 0}) {
++            const size_t w    = as[k].T.size() - 1;  // (what it wrote and read: the last token is not read)
++            const ids_t  next = cat(cat(ps[k], head(as[k].T, w)), run_of(120 + k, 3));
++            answer       x    = ask(be, cv, next, 2);
++            CHECKF(x.reused == (int64_t) (ps[k].size() + w), "conversation %zu reused %lld after the restart", k,
++                   (long long) x.reused);
++            consistent(be, cv, next, x, "after the restart");
++        }
++        oo.pool->wait_disk();
++    }
++    {
++        // another key: the files are not used (and left alone)
++        fake_backend             be(bo);
++        std::vector<std::string> log;
++        q4::convo_options        o2 = o;
++        o2.key                      = "another model";
++        o2.pool                     = std::make_shared<q4::convo_pool>(be, o2, into(log));
++        q4::convo cv(be, o2, into(log));
++        cv.load();
++        CHECK(o2.pool->on_disk() == 0);
++        CHECK(has_line(log, "other files not used"));
++        CHECK(n_files() >= 5);
++    }
++    {
++        // a damaged file: refused when read, removed, the prompt read from 0
++        std::filesystem::path victim;
++        for (const auto & e : std::filesystem::directory_iterator(dir, ec)) {
++            if (e.path().extension() == ".q4conv") {
++                victim = e.path();
++            }
++        }
++        std::vector<uint8_t> bytes = slurp(victim);
++        bytes[bytes.size() - 3] ^= 0x40u;
++        {
++            std::ofstream f(victim, std::ios::binary | std::ios::trunc);
++            f.write((const char *) bytes.data(), (std::streamsize) bytes.size());
++        }
++        fake_backend             be(bo);
++        std::vector<std::string> log;
++        q4::convo_options        oo = o;
++        oo.pool                     = std::make_shared<q4::convo_pool>(be, o, into(log));
++        q4::convo cv(be, oo, into(log));
++        cv.load();
++        const size_t on = oo.pool->on_disk();
++        // (whichever conversation it holds: ask every one; the damaged one reads from 0, the others reuse)
++        int refused = 0;
++        for (size_t k = 0; k < ps.size(); ++k) {
++            const ids_t next = cat(ps[k], run_of(130 + k, 2));
++            answer      x    = ask(be, cv, next, 2);
++            consistent(be, cv, next, x, "damaged");
++            refused += x.reused == 0;
++        }
++        oo.pool->wait_disk();
++        CHECKF(refused >= 1, "no prompt read from 0 (%d)", refused);
++        CHECK(has_line(log, "was refused"));
++        CHECK(!std::filesystem::exists(victim));
++        CHECK(oo.pool->on_disk() < on + ps.size());
++    }
++    {
++        // the cap: the files hold at most dir_bytes, the least recently used given up
++        std::filesystem::remove_all(dir, ec);
++        fake_backend             be(bo);
++        std::vector<std::string> log;
++        q4::convo_options        o3 = o;
++        o3.dir_bytes                = 1200;  // (a file of these is 300 to 450 bytes)
++        o3.pool                     = std::make_shared<q4::convo_pool>(be, o3, into(log));
++        q4::convo cv(be, o3, into(log));
++        for (uint64_t k = 0; k < 8; ++k) {
++            ask(be, cv, cat({TURN}, run_of(140 + k, 40)), 2);
++        }
++        o3.pool->wait_disk();
++        CHECKF(o3.pool->disk_bytes() <= 1200, "%llu bytes on the disk", (unsigned long long) o3.pool->disk_bytes());
++        CHECK(o3.pool->on_disk() >= 1);
++        CHECK(has_line(log, "gave up a conversation of"));
++        uint64_t real = 0;
++        for (const auto & e : std::filesystem::directory_iterator(dir, ec)) {
++            real += e.path().extension() == ".q4conv" ? (uint64_t) std::filesystem::file_size(e.path()) : 0;
++        }
++        CHECK(real == o3.pool->disk_bytes());
++        // too short for the disk (dir_min): dropped, as without a disk tier
++        q4::convo_options o4 = o;
++        o4.dir_min           = 1000;
++        fake_backend be4(bo);
++        o4.pool = std::make_shared<q4::convo_pool>(be4, o4, quiet());
++        q4::convo cv4(be4, o4, quiet());
++        for (uint64_t k = 0; k < 4; ++k) {
++            ask(be4, cv4, cat({TURN}, run_of(150 + k, 40)), 2);
++        }
++        o4.pool->wait_disk();
++        CHECK(o4.pool->on_disk() == 0);
++    }
++    std::filesystem::remove_all(dir, ec);
++}
++
++// --- a shared pool at the end: every convo's live conversation and the kept ones, to the file or to the disk tier, and
++// back at the next start -------------------------------------------------------------------------------------------
++void test_pool_save() {
++    for (bool disk : {false, true}) {
++        const std::string     what = disk ? "the disk" : "the file";
++        fake_backend::options bo;
++        bo.n_vocab   = V;
++        bo.n_seq_max = 3;
++        const std::filesystem::path dir  = scratch() / "pool-save";
++        const std::filesystem::path file = scratch() / "pool-save.q4slots";
++        std::error_code             ec;
++        std::filesystem::remove_all(dir, ec);
++        std::filesystem::remove(file, ec);
++        q4::convo_options o = keep_opts();
++        o.keep_max          = 4;
++        o.key               = "test pool save";
++        if (disk) {
++            o.dir     = dir.string();
++            o.dir_min = 10;
++        } else {
++            o.file = file.string();
++        }
++        std::vector<ids_t>  ps;
++        std::vector<answer> as;
++        {
++            fake_backend             be(bo);
++            std::vector<std::string> log;
++            q4::convo_options        oo = o;
++            oo.pool                     = std::make_shared<q4::convo_pool>(be, o, into(log));
++            q4::convo a(be, oo, into(log)), b(be, oo, into(log)), c(be, oo, into(log));
++            for (uint64_t k = 0; k < 4; ++k) {  // a: two (one kept), b and c: one each
++                q4::convo & cv = k < 2 ? a : k == 2 ? b : c;
++                ps.push_back(cat({TURN}, run_of(200 + k, 30 + 4 * k)));
++                as.push_back(ask(be, cv, ps.back(), 3));
++            }
++            CHECK(oo.pool->size() == 1);
++            oo.pool->save_begin();
++            for (q4::convo * cv : {&a, &b, &c}) {
++                cv->stash();
++            }
++            oo.pool->save();
++            CHECKF(has_line(log, disk ? "wrote 4 conversations" : "4 conversations"), "%s: the save's line",
++                   what.c_str());
++        }
++        {
++            fake_backend             be(bo);
++            std::vector<std::string> log;
++            q4::convo_options        oo = o;
++            oo.pool                     = std::make_shared<q4::convo_pool>(be, o, into(log));
++            q4::convo a(be, oo, into(log)), b(be, oo, into(log));
++            a.load();
++            CHECKF(oo.pool->size() + oo.pool->on_disk() == 4, "%s: %zu + %zu found", what.c_str(), oo.pool->size(),
++                   oo.pool->on_disk());
++            for (size_t k = 0; k < ps.size(); ++k) {
++                q4::convo & cv   = k % 2 ? b : a;
++                const size_t w   = as[k].T.size() - 1;
++                const ids_t next = cat(cat(ps[k], head(as[k].T, w)), run_of(210 + k, 3));
++                answer      x    = ask(be, cv, next, 2);
++                CHECKF(x.reused == (int64_t) (ps[k].size() + w), "%s: conversation %zu reused %lld", what.c_str(), k,
++                       (long long) x.reused);
++                consistent(be, cv, next, x, what.c_str());
++            }
++            oo.pool->wait_disk();
++        }
++        std::filesystem::remove_all(dir, ec);
++        std::filesystem::remove(file, ec);
++    }
++}
++
+ int main() {
+     const auto t0 = std::chrono::steady_clock::now();
+     struct part {
+@@ -819,7 +1178,8 @@ int main() {
+     const part parts[] = {
+         {"kinds", test_kinds},   {"budget peak", test_budget_peak}, {"kept", test_kept},
+         {"pause keep", test_pause_keep}, {"long answer", test_long_answer}, {"file", test_file},
+-        {"cold", test_cold},
++        {"cold", test_cold},     {"crc", test_crc},       {"shared pool", test_shared_pool},
++        {"adopt", test_adopt},   {"disk", test_disk},     {"pool save", test_pool_save},
+         {"cpu full", [] { test_cpu("full"); }},  {"cpu split", [] { test_cpu("split"); }},
+         {"cpu sparse", [] { test_cpu("sparse"); }}, {"cpu wide", [] { test_cpu("wide"); }},
+     };
+diff --git a/tests/qwen4moe/test_serve.cpp b/tests/qwen4moe/test_serve.cpp
+index aa5631e..42f00d2 100644
+--- a/tests/qwen4moe/test_serve.cpp
++++ b/tests/qwen4moe/test_serve.cpp
+@@ -3175,6 +3175,121 @@ void test_parallel_turns() {
+     }
+ }
+ 
++// --parallel with shared kept conversations and copies (shared_keep, slot_copy): a conversation set aside by one
++// conversation state is taken back by another, a request starts from a copy of a running conversation's state, and a
++// request that comes with a STOP finds the stopped conversation's state free
++void test_parallel_shared() {
++    auto log_has = [](engine & e, const char * what) {
++        for (const auto & l : e.plog.all()) {
++            if (l.text.find(what) != std::string::npos) {
++                return true;
++            }
++        }
++        return false;
++    };
++    auto keep = [](q4::serve_options & o) {
++        o.parallel  = 2;
++        o.keep_max  = 4;
++        o.keep_min  = 8;
++        o.turn_id   = -1;
++        o.snapshot_every = 0;
++    };
++    // A, B, C one after another on two states: C takes A's, A's next turn finds it in the shared pool
++    for (bool shared : {false, true}) {
++        fake_backend::options bo;
++        bo.n_seq_max = 2;
++        engine e(bo, [&](q4::serve_options & o) {
++            keep(o);
++            o.shared_keep = shared;
++        });
++        const ids_t pa = prompt_of(160, 40), pb = prompt_of(161, 30), pc = prompt_of(162, 30);
++        e.send(gen_line(6, pa, std::string(NO_END) + " rid=1"));
++        mlines ma = collect_multi(e, 1);
++        e.send(gen_line(6, pb, std::string(NO_END) + " rid=2"));
++        collect_multi(e, 1);
++        e.send(gen_line(6, pc, std::string(NO_END) + " rid=3"));
++        collect_multi(e, 1);
++        const ids_t next = cat(cat(pa, head(ma.by[1].T, 5)), prompt_of(163, 6));
++        e.send(gen_line(6, next, std::string(NO_END) + " rid=4"));
++        mlines m = collect_multi(e, 1);
++        const std::string what = shared ? "shared" : "own pools";
++        check_multi(m.by[4], next.size(), 6, what);
++        CHECK(m.by[4].T == q4test::fake_greedy(next, V, 6, no_end()));
++        if (shared) {
++            CHECKF(m.by[4].reused() == (int64_t) pa.size() + 5, "%s: A's next turn reused %lld", what.c_str(),
++                   (long long) m.by[4].reused());
++            CHECK(log_has(e, "reused from kept"));
++        } else {
++            CHECKF(m.by[4].reused() == 0, "%s: A's next turn reused %lld", what.c_str(), (long long) m.by[4].reused());
++        }
++    }
++
++    // a running conversation's state copied: the second request shares the first's prompt and comes while it runs
++    for (bool copy : {false, true}) {
++        fake_backend::options bo;
++        bo.n_seq_max = 2;
++        engine e(bo, [&](q4::serve_options & o) {
++            keep(o);
++            o.slot_copy     = copy;
++            o.slot_copy_min = 8;
++        });
++        const ids_t p1 = prompt_of(170, 60);
++        const ids_t p2 = cat(p1, prompt_of(171, 9));
++        hold_after(e, p1.size(), 3);
++        e.send(gen_line(30, p1, std::string(NO_END) + " rid=1"));
++        CHECK(e.g.wait_held());
++        e.send(gen_line(5, p2, std::string(NO_END) + " rid=2"));
++        CHECK(e.pin.wait_drained());
++        e.g.release();
++        mlines m = collect_multi(e, 2);
++        e.be.on_step = nullptr;
++        const std::string what = copy ? "copy" : "no copy";
++        check_multi(m.by[1], p1.size(), 30, what + " rid 1");
++        check_multi(m.by[2], p2.size(), 5, what + " rid 2");
++        CHECK(m.by[1].T == q4test::fake_greedy(p1, V, 30, no_end()));
++        CHECK(m.by[2].T == q4test::fake_greedy(p2, V, 5, no_end()));
++        if (copy) {
++            // (p1's len - 1 point: the running state holds p1 and its first tokens, p2 leaves it after p1)
++            CHECKF(m.by[2].reused() == (int64_t) p1.size() - 1, "%s: reused %lld", what.c_str(),
++                   (long long) m.by[2].reused());
++            CHECK(log_has(e, "copied"));
++            CHECK(log_has(e, "reused from copy"));
++        } else {
++            CHECKF(m.by[2].reused() == 0, "%s: reused %lld", what.c_str(), (long long) m.by[2].reused());
++        }
++    }
++
++    // a client that cancels and asks again: the new request goes on from the stopped conversation's state
++    for (bool shared : {false, true}) {
++        fake_backend::options bo;
++        bo.n_seq_max = 2;
++        engine e(bo, [&](q4::serve_options & o) {
++            keep(o);
++            o.shared_keep = shared;
++        });
++        const ids_t p1 = prompt_of(180, 50);
++        e.send(gen_line(4, prompt_of(181, 20), std::string(NO_END) + " rid=9"));  // (the other state: used once)
++        collect_multi(e, 1);
++        hold_after(e, p1.size(), 4);
++        e.send(gen_line(100, p1, std::string(NO_END) + " rid=1"));
++        CHECK(e.g.wait_held());
++        e.send("STOP 1");
++        e.send(gen_line(8, p1, std::string(NO_END) + " rid=2"));
++        CHECK(e.pin.wait_drained());
++        e.g.release();
++        mlines m = collect_multi(e, 2);
++        e.be.on_step = nullptr;
++        const std::string what = shared ? "resend shared" : "resend own";
++        CHECKF(m.by[1].finish() == "cancel", "%s: rid 1 %s", what.c_str(), m.by[1].finish().c_str());
++        check_multi(m.by[2], p1.size(), 8, what + " rid 2");
++        CHECK(m.by[2].T == q4test::fake_greedy(p1, V, 8, no_end()));
++        // (the STOP is seen at the stopped conversation's next step, in the turn under way: with or without the
++        // shared pool the new request finds that state free; reap_halted covers a STOP seen only between turns)
++        CHECKF(m.by[2].reused() == (int64_t) p1.size() - 1, "%s: reused %lld", what.c_str(),
++               (long long) m.by[2].reused());
++    }
++}
++
+ void test_parallel_watchdog() {
+     struct hangs {
+         std::mutex               m;
+@@ -3252,6 +3367,7 @@ int main() {
+         {"starts", test_starts},       {"modes", test_modes},
+         {"parallel", test_parallel},     {"parallel watchdog", test_parallel_watchdog},
+         {"parallel turns", test_parallel_turns},
++        {"parallel shared", test_parallel_shared},
+     };
+     for (const part & pt : parts) {
+         const int  f0 = g_fail, c0 = g_checks;

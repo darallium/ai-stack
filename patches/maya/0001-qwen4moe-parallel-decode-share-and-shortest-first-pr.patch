@@ -1,0 +1,386 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ai-stack <ai-stack@localhost>
+Date: Sun, 20 Dec 2026 15:33:07 +0900
+Subject: [PATCH 1/2] qwen4moe --parallel: decode share and shortest-first
+ prompt reading
+
+MAYA_Q4_DECODE_SHARE: while prompts are read, the running conversations decode
+for that share of each turn's time instead of one batched step a turn.
+MAYA_Q4_PREFILL_ORDER=shortest: a turn reads one prompt's chunk, the fewest
+inputs left first, with every passed turn counting as a chunk read.
+---
+ docs/qwen4moe/SWITCHES.md     |   2 +
+ src/qwen4moe/q4_main.cpp      |  20 +++++-
+ src/qwen4moe/q4_serve.cpp     | 112 ++++++++++++++++++++++++++++------
+ src/qwen4moe/q4_serve.h       |   5 ++
+ tests/qwen4moe/test_serve.cpp |  97 +++++++++++++++++++++++++++++
+ 5 files changed, 216 insertions(+), 20 deletions(-)
+
+diff --git a/docs/qwen4moe/SWITCHES.md b/docs/qwen4moe/SWITCHES.md
+index 121c912..042534f 100644
+--- a/docs/qwen4moe/SWITCHES.md
++++ b/docs/qwen4moe/SWITCHES.md
+@@ -81,6 +81,8 @@ Described with the protocol they belong to: [PROTOCOL.md](PROTOCOL.md), 1.2 and
+ | `MAYA_Q4_SLOT_FILE` | `<model file>.q4slots` | Where they are kept at the end |
+ | `MAYA_Q4_SLOT_FILE_MIB` | `16384` | That file's cap |
+ | `MAYA_Q4_WATCHDOG_S` | `1800` | Seconds a request may write nothing; `0`: off |
++| `MAYA_Q4_DECODE_SHARE` | `0` (0..90) | `--parallel`: while prompts are read, the percent of each turn's time the running conversations decode in, in batched steps one after another (at least one a turn). `0`: one batched step a turn, so a conversation writes one token per prompt chunk read beside it. The tokens written are the same either way; prompts take longer to read when others decode |
++| `MAYA_Q4_PREFILL_ORDER` | `all` | `--parallel`: `all` reads a chunk of every prompt in flight each turn; `shortest` reads one prompt's chunk a turn, the one with the fewest inputs left (every turn a prompt waits counts as a chunk read, so a long one is not passed over for ever). The chunks are the same either way |
+ | `MAYA_Q4_DRAFT_IDS` | written by the server | The requests `--drafting auto` measures on |
+ | `MAYA_Q4_NO_REUSE` | `0` | `1`: every prompt is read from the start (cold measurements) |
+ 
+diff --git a/src/qwen4moe/q4_main.cpp b/src/qwen4moe/q4_main.cpp
+index 2537ef1..2e4e9c4 100644
+--- a/src/qwen4moe/q4_main.cpp
++++ b/src/qwen4moe/q4_main.cpp
+@@ -418,7 +418,10 @@ const char * const USAGE =
+     "MAYA_Q4_SLOT_CAP (kept besides the live one, default 4), MAYA_Q4_SLOT_MIN (the shortest kept, tokens, default\n"
+     "1024), MAYA_Q4_SLOT_MIB (their RAM, default 0: no limit), MAYA_Q4_SLOT_FILE (written at QUIT, read at the start;\n"
+     "default <model>.q4slots), MAYA_Q4_SLOT_FILE_MIB (its cap, default 16384); MAYA_Q4_WATCHDOG_S (a request that\n"
+-    "writes no line for that long ends the engine, issue #29, exit code 4; default 1800, 0: off)\n";
++    "writes no line for that long ends the engine, issue #29, exit code 4; default 1800, 0: off); --parallel's turns:\n"
++    "MAYA_Q4_DECODE_SHARE (while prompts are read, the percent of each turn the running conversations decode in,\n"
++    "0..90, default 0: one batched step a turn), MAYA_Q4_PREFILL_ORDER (all: a chunk of every prompt a turn, the\n"
++    "default; shortest: one prompt's chunk a turn, the fewest inputs left first)\n";
+ 
+ bool to_int(const std::string & s, int64_t lo, int64_t hi, int64_t & v) {
+     if (s.empty()) {
+@@ -1425,6 +1428,13 @@ int run(int argc, char ** argv) {
+     bool          every_given = false;
+     const int     every_env = (int) env_i64("MAYA_Q4_SNAPSHOT_EVERY", 0, INT32_MAX, 4096, &every_given, "the default");
+     const int64_t watchdog  = env_i64("MAYA_Q4_WATCHDOG_S", 0, 7 * 86400, 1800);
++    const int     dec_share = (int) env_i64("MAYA_Q4_DECODE_SHARE", 0, 90, 0);
++    const char *  order_env = std::getenv("MAYA_Q4_PREFILL_ORDER");
++    const std::string order = order_env && *order_env ? std::string(order_env) : std::string("all");
++    if (order != "all" && order != "shortest") {
++        say("maya-qwen4moe: WARNING - MAYA_Q4_PREFILL_ORDER=" + order + " is not all or shortest; using all");
++    }
++    const bool    pp_one    = order == "shortest";
+     bool          mib_given = false;
+     const int64_t mib_env   = env_i64("MAYA_Q4_SNAPSHOT_MIB", 0, INT64_C(1) << 40, 0, &mib_given, "the default");
+     if (!a.profile.empty()) {
+@@ -1774,6 +1784,12 @@ int run(int argc, char ** argv) {
+         say("maya-qwen4moe: env MAYA_Q4_SLOT_KEEP=0 (no kept conversations but a PAUSE keep's; 1 keeps them, also "
+             "across starts)");
+     }
++    if (a.parallel > 1) {
++        say(strf("maya-qwen4moe: env MAYA_Q4_DECODE_SHARE=%d MAYA_Q4_PREFILL_ORDER=%s (while prompts are read, the "
++                 "running conversations decode %d%% of each turn's time%s; a turn reads %s)", dec_share,
++                 pp_one ? "shortest" : "all", dec_share, dec_share ? "" : ": one batched step a turn",
++                 pp_one ? "one prompt's chunk, the fewest inputs left first" : "a chunk of every prompt in flight"));
++    }
+     say(strf("maya-qwen4moe: env MAYA_Q4_WATCHDOG_S=%lld (%s)", (long long) watchdog,
+              watchdog ? "a request that writes no line for that long ends the engine, issue #29" : "no watchdog"));
+     if (a.eos_given) {
+@@ -1806,6 +1822,8 @@ int run(int argc, char ** argv) {
+     so.info_extra.push_back(std::string("spec_ref=") + q4::check::k_spec_ref);
+     so.snapshot_written = written;
+     so.no_reuse         = no_reuse;
++    so.decode_share     = dec_share;
++    so.prefill_one      = pp_one;
+     so.watchdog_s       = (double) watchdog;
+     for (size_t i = 0; i < vf.tokens.size(); ++i) {
+         if (vf.tokens[i] == "<|im_start|>") {
+diff --git a/src/qwen4moe/q4_serve.cpp b/src/qwen4moe/q4_serve.cpp
+index 5310574..d94225a 100644
+--- a/src/qwen4moe/q4_serve.cpp
++++ b/src/qwen4moe/q4_serve.cpp
+@@ -1374,6 +1374,7 @@ struct serve_session::impl {
+         int32_t          pending = -1;      // the token written, not yet appended (the batched step)
+         bool             fresh   = false;   // logits holds the row to pick from
+         uint64_t         used    = 0;       // when this slot was last used
++        int64_t          passed  = 0;       // turns its prompt waited while another one was read (prefill_one)
+     };
+     int                                 n_par = 1;  // conversations at once (1: the path above)
+     std::vector<std::unique_ptr<mslot>> slots;
+@@ -2228,6 +2229,17 @@ struct serve_session::impl {
+         }
+     }
+ 
++    // Where a conversation's prompt goes on from (7.2): its state brought there, the points to take planned
++    void prepare_slot(mslot & s) {
++        // the steering setting the conversation is read with: a change starts it over (as in the single path)
++        s.cv->set_steer((s.cvec_on ? 1u : 0u) | (s.ablate_on ? 2u : 0u));
++        // (a prompt whose pictures are not the ones its state was read with starts over, as in the single path)
++        const bool other = s.plan.has_pictures() && s.plan.signature != s.picture_sig;
++        s.reused   = s.cv->prepare(s.r.ids, s.r.marks, s.snap_at, opt.no_reuse || s.r.cold || other);
++        s.prepared = true;
++        s.picture_sig = s.plan.signature;
++    }
++
+     // One prompt step: the next chunk of ids, a PP line, and on the last one the row the first token is picked from
+     void prompt_step(mslot & s) {
+         const halt h = halted_rid(s.rid);
+@@ -2238,13 +2250,7 @@ struct serve_session::impl {
+             return;
+         }
+         if (!s.prepared) {
+-            // the steering setting the conversation is read with: a change starts it over (as in the single path)
+-            s.cv->set_steer((s.cvec_on ? 1u : 0u) | (s.ablate_on ? 2u : 0u));
+-            // (a prompt whose pictures are not the ones its state was read with starts over, as in the single path)
+-            const bool other = s.plan.has_pictures() && s.plan.signature != s.picture_sig;
+-            s.reused   = s.cv->prepare(s.r.ids, s.r.marks, s.snap_at, opt.no_reuse || s.r.cold || other);
+-            s.prepared = true;
+-            s.picture_sig = s.plan.signature;
++            prepare_slot(s);
+         }
+         const int64_t total = (int64_t) s.r.ids.size() - s.reused;
+         const int64_t off   = s.reused + s.off;  // the id index the next input is
+@@ -2376,14 +2382,87 @@ struct serve_session::impl {
+         s.pending = tok;
+     }
+ 
+-    // A turn: a prompt chunk each, the held tokens in one batched step, then a token each
+-    void multi_round() {
++    // The prompt a prefill_one turn reads a chunk of: every waiting prompt is prepared first (where it goes on from
++    // decides what is left), then the one with the fewest inputs left, a turn it waited counting as a chunk read, so
++    // a long prompt is not passed over for ever; equal ones by age
++    mslot * next_prompt() {
++        for (auto & sp : slots) {
++            mslot & s = *sp;
++            if (s.rid >= 0 && s.ph == mslot::ph::prompt && !s.prepared) {
++                run_step(s, [&] { prepare_slot(s); });
++            }
++        }
++        mslot * best = nullptr;
++        int64_t best_k = 0;
++        for (auto & sp : slots) {
++            mslot & s = *sp;
++            if (s.rid < 0 || s.ph != mslot::ph::prompt) {
++                continue;
++            }
++            const int64_t left = s.n - s.reused - s.off;
++            const int64_t k    = left - s.passed * std::max<int64_t>(1, opt.prefill_chunk);
++            if (best == nullptr || k < best_k || (k == best_k && s.used < best->used)) {
++                best   = &s;
++                best_k = k;
++            }
++        }
+         for (auto & sp : slots) {
+             mslot & s = *sp;
+             if (s.rid >= 0 && s.ph == mslot::ph::prompt) {
+-                run_step(s, [&] { prompt_step(s); });
++                s.passed = &s == best ? 0 : s.passed + 1;
+             }
+         }
++        return best;
++    }
++
++    bool any_prompt() const {
++        for (const auto & sp : slots) {
++            if (sp->rid >= 0 && sp->ph == mslot::ph::prompt) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    // A turn: a prompt chunk each (prefill_one: one prompt's), then the decode: the held tokens in one batched step
++    // and a token each - again and again while prompts are still read, for decode_share of the turn's time
++    void multi_round() {
++        const clk::time_point t_read = clk::now();
++        bool                  read   = false;
++        if (opt.prefill_one) {
++            if (mslot * p = next_prompt()) {
++                run_step(*p, [&] { prompt_step(*p); });
++                read = true;
++            }
++        } else {
++            for (auto & sp : slots) {
++                mslot & s = *sp;
++                if (s.rid >= 0 && s.ph == mslot::ph::prompt) {
++                    run_step(s, [&] { prompt_step(s); });
++                    read = true;
++                }
++            }
++        }
++        const int    share  = std::max(0, std::min(90, opt.decode_share));
++        const double budget = read && share > 0 ? ms_between(t_read, clk::now()) * share / (100.0 - share) : 0.0;
++        const clk::time_point t_dec = clk::now();
++        while (decode_round() && budget > 0.0 && any_prompt() && ms_between(t_dec, clk::now()) < budget) {
++        }
++        // the watchdog (1.6): a request it watched is over, and no other one is running, so there is nothing to watch
++        // (the single path's `watch` disarms at its request's end: an idle engine must not look like a hang)
++        bool any = false;
++        for (auto & sp : slots) {
++            any = any || sp->rid >= 0;
++        }
++        if (!any) {
++            wd_req.store(-1);
++        }
++    }
++
++    // The decode part of a turn: the held tokens in one batched step, then a token each; false: no conversation
++    // was decoding
++    bool decode_round() {
++        bool stepped = false;
+         std::vector<step_input> items;
+         std::vector<mslot *>    owners;
+         for (auto & sp : slots) {
+@@ -2400,6 +2479,7 @@ struct serve_session::impl {
+             }
+         }
+         if (!items.empty()) {
++            stepped = true;
+             wd_req.store(owners[0]->rid);
+             std::string why;
+             try {
+@@ -2431,17 +2511,10 @@ struct serve_session::impl {
+             mslot & s = *sp;
+             if (s.rid >= 0 && s.ph == mslot::ph::decode && s.fresh) {
+                 run_step(s, [&] { decode_step(s); });
++                stepped = true;
+             }
+         }
+-        // the watchdog (1.6): a request it watched is over, and no other one is running, so there is nothing to watch
+-        // (the single path's `watch` disarms at its request's end: an idle engine must not look like a hang)
+-        bool any = false;
+-        for (auto & sp : slots) {
+-            any = any || sp->rid >= 0;
+-        }
+-        if (!any) {
+-            wd_req.store(-1);
+-        }
++        return stepped;
+     }
+ 
+     void multi_gen(const std::string & line, int64_t rid) {
+@@ -2551,6 +2624,7 @@ struct serve_session::impl {
+         s.snap_at.clear();
+         s.pending = -1;
+         s.fresh   = false;
++        s.passed  = 0;
+         s.ph      = mslot::ph::prompt;
+         s.used    = ++use_clock;
+     }
+diff --git a/src/qwen4moe/q4_serve.h b/src/qwen4moe/q4_serve.h
+index 914b944..2e875db 100644
+--- a/src/qwen4moe/q4_serve.h
++++ b/src/qwen4moe/q4_serve.h
+@@ -102,6 +102,11 @@ struct serve_options {
+     int64_t              n_ctx          = 0;     // READY's context; 0: the backend's n_ctx
+     int                  parallel       = 1;     // conversations at once: READY's multi=<n>; 1: one, no multi=
+     int64_t              prefill_chunk  = 512;   // prompt inputs per step: one PP line each, STOP looked at between
++    // --parallel's turns (3.4): while prompts are read, the share of each turn's time the running conversations
++    // decode in (0..90 percent; 0: one batched step a turn, as before) and whether a turn reads one prompt's chunk
++    // (the one with the fewest inputs left, older waits first) instead of a chunk of every prompt in flight
++    int                  decode_share   = 0;
++    bool                 prefill_one    = false;
+     std::vector<int32_t> end_ids;                // the end set (4.4): INFO eos=
+     int                  stat_every     = 8;     // a STAT line after every n-th T (0: none)
+     int                  snapshots_max  = 8;     // restore points kept (0: none, a prompt is reused only from the
+diff --git a/tests/qwen4moe/test_serve.cpp b/tests/qwen4moe/test_serve.cpp
+index 361cece..aa5631e 100644
+--- a/tests/qwen4moe/test_serve.cpp
++++ b/tests/qwen4moe/test_serve.cpp
+@@ -3079,6 +3079,102 @@ void test_parallel() {
+ 
+ // PROTOCOL.md 1.6 with several conversations: an engine whose requests are all answered watches nothing (an idle
+ // engine is not a hang), and a request that comes after an idle is watched from its own start
++// --parallel's turns (decode_share, prefill_one): the running conversations go on while a long prompt is read, a
++// short prompt that comes with a long one is read first, and every conversation writes what it writes alone
++void test_parallel_turns() {
++    // the most tokens of `rid` that came between two PP lines of `pp_rid`
++    auto most_between = [](const mlines & m, int64_t rid, int64_t pp_rid) {
++        int  most = 0, run = 0;
++        bool in   = false;
++        for (const auto & o : m.order) {
++            if (o.first == pp_rid && o.second == "PP") {
++                most = in ? std::max(most, run) : most;
++                run  = 0;
++                in   = true;
++            } else if (in && o.first == rid && o.second == "T") {
++                ++run;
++            }
++        }
++        return most;
++    };
++    for (int share : {0, 50}) {
++        fake_backend::options bo;
++        bo.n_seq_max = 2;
++        engine e(bo, [share](q4::serve_options & o) {
++            o.parallel      = 2;
++            o.prefill_chunk = 16;
++            o.decode_share  = share;
++        });
++        const ids_t p1 = prompt_of(70, 20), p2 = prompt_of(71, 400);
++        // a prompt step takes 20 ms and a token 1 ms: the share is one of time
++        e.be.on_step = [](int32_t, int64_t, int64_t n) {
++            std::this_thread::sleep_for(std::chrono::milliseconds(n > 1 ? 20 : 1));
++        };
++        e.send(gen_line(120, p1, std::string(NO_END) + " rid=1"));
++        e.send(gen_line(8, p2, std::string(NO_END) + " rid=2"));
++        mlines m = collect_multi(e, 2, 60.0);
++        e.be.on_step = nullptr;
++        const std::string what = "decode share " + std::to_string(share);
++        check_multi(m.by[1], p1.size(), 120, what + " rid 1");
++        check_multi(m.by[2], p2.size(), 8, what + " rid 2");
++        CHECKF(m.by[1].T == q4test::fake_greedy(p1, V, 120, no_end()), "%s: rid 1 wrote other tokens", what.c_str());
++        CHECKF(m.by[2].T == q4test::fake_greedy(p2, V, 8, no_end()), "%s: rid 2 wrote other tokens", what.c_str());
++        const int most = most_between(m, 1, 2);
++        if (share == 0) {
++            CHECKF(most <= 1, "%s: %d tokens between two prompt steps", what.c_str(), most);
++        } else {
++            CHECKF(most >= 4, "%s: only %d tokens between two prompt steps", what.c_str(), most);
++        }
++    }
++
++    for (bool one : {false, true}) {
++        fake_backend::options bo;
++        bo.n_seq_max = 2;
++        engine e(bo, [one](q4::serve_options & o) {
++            o.parallel      = 2;
++            o.prefill_chunk = 16;
++            o.prefill_one   = one;
++        });
++        const ids_t pl = prompt_of(72, 320), ps = prompt_of(73, 40);
++        e.g.close();
++        std::atomic<bool> first{true};
++        e.be.on_step = [&e, &first](int32_t, int64_t, int64_t) {
++            if (first.exchange(false)) {
++                e.g.pass();  // (the long prompt's first step waits until the short one is in)
++            }
++        };
++        e.send(gen_line(4, pl, std::string(NO_END) + " rid=1"));
++        CHECK(e.g.wait_held());
++        e.send(gen_line(4, ps, std::string(NO_END) + " rid=2"));
++        CHECK(e.pin.wait_drained());
++        e.g.release();
++        mlines m = collect_multi(e, 2);
++        e.be.on_step = nullptr;
++        const std::string what = one ? "prefill shortest" : "prefill all";
++        check_multi(m.by[1], pl.size(), 4, what + " rid 1");
++        check_multi(m.by[2], ps.size(), 4, what + " rid 2");
++        CHECK(m.by[1].T == q4test::fake_greedy(pl, V, 4, no_end()));
++        CHECK(m.by[2].T == q4test::fake_greedy(ps, V, 4, no_end()));
++        size_t long_pp2 = SIZE_MAX, short_last = SIZE_MAX, n_long = 0, n_short = 0;
++        for (size_t i = 0; i < m.order.size(); ++i) {
++            if (m.order[i].second != "PP") {
++                continue;
++            }
++            if (m.order[i].first == 1 && ++n_long == 2) {
++                long_pp2 = i;
++            }
++            if (m.order[i].first == 2 && ++n_short == m.by[2].pp.size()) {
++                short_last = i;
++            }
++        }
++        if (one) {
++            CHECKF(short_last < long_pp2, "%s: the short prompt was not read first", what.c_str());
++        } else {
++            CHECKF(long_pp2 < short_last, "%s: the prompts did not take turns", what.c_str());
++        }
++    }
++}
++
+ void test_parallel_watchdog() {
+     struct hangs {
+         std::mutex               m;
+@@ -3155,6 +3251,7 @@ int main() {
+         {"cpu backend", test_cpu_backend}, {"watchdog", test_watchdog},
+         {"starts", test_starts},       {"modes", test_modes},
+         {"parallel", test_parallel},     {"parallel watchdog", test_parallel_watchdog},
++        {"parallel turns", test_parallel_turns},
+     };
+     for (const part & pt : parts) {
+         const int  f0 = g_fail, c0 = g_checks;

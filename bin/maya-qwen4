@@ -10,6 +10,9 @@ engine="maya-qwen4"
 
 QWEN4_MAYA_REPO=https://github.com/mw00/project-maya.git
 QWEN4_MAYA_REV=58ad9406b09306780e809c23f8ec70463f398b73 # mw00/project-maya v1.2.16
+QWEN4_MAYA_PATCHES=("$here"/patches/maya/*.patch)
+QWEN4_MAYA_PATCH_ID=$(cat "${QWEN4_MAYA_PATCHES[@]}" | sha256sum | cut -c1-12)
+QWEN4_MAYA_BUILD="maya@$QWEN4_MAYA_REV+patches-$QWEN4_MAYA_PATCH_ID"
 QWEN4_MAYA_DIR="${QWEN4_MAYA_DIR:-$data_dir/maya}"
 QWEN4_MAYA_CONFIG="$QWEN4_MAYA_DIR/maya-qwen4.json"
 QWEN4_ENGINE="$QWEN4_MAYA_DIR/build/maya-qwen4moe"
@@ -65,7 +68,7 @@ if [ "$QWEN4_MAX_NUM_SEQS" -gt 1 ] && [ "$QWEN4_DRAFTING" != off ]; then
   exit 1
 fi
 # 設定ファイルに書き出す値が変わったらセットアップを再実行する。
-QWEN4_SETUP_ID="maya@$QWEN4_MAYA_REV model=$QWEN4_SOURCE ctx=$QWEN4_MAX_MODEL_LEN seqs=$QWEN4_MAX_NUM_SEQS drafting=$QWEN4_DRAFTING name=$QWEN4_SERVED_NAME"
+QWEN4_SETUP_ID="$QWEN4_MAYA_BUILD model=$QWEN4_SOURCE ctx=$QWEN4_MAX_MODEL_LEN seqs=$QWEN4_MAX_NUM_SEQS drafting=$QWEN4_DRAFTING name=$QWEN4_SERVED_NAME"
 
 merge_bf16() {
   local out="$QWEN4_QUANT_DIR" stamp="$QWEN4_QUANT_DIR/AI_STACK_MERGED"
@@ -99,13 +102,21 @@ setup() {
     download_model "$QWEN4_MODEL_ID" "$QWEN4_MODEL_REVISION" "$QWEN4_MODEL_DIR" 64 "${QWEN4_FILES[@]}"
   fi
 
-  echo "== $engine 2/5 Project Maya source: $QWEN4_MAYA_REPO @ $QWEN4_MAYA_REV"
+  echo "== $engine 2/5 Project Maya source: $QWEN4_MAYA_REPO @ $QWEN4_MAYA_REV + patches/maya ($QWEN4_MAYA_PATCH_ID)"
   [ -d "$maya/.git" ] || git clone --quiet --filter=blob:none --no-checkout "$QWEN4_MAYA_REPO" "$maya"
+  local applied="$maya/.git/AI_STACK_PATCHES" patch
   # --no-checkout で clone した直後は HEAD が有効でも作業ツリーは空。
-  if [ "$(git -C "$maya" rev-parse --verify --quiet HEAD || true)" != "$QWEN4_MAYA_REV" ] || [ ! -f "$maya/maya.sh" ]; then
+  if [ "$(git -C "$maya" rev-parse --verify --quiet HEAD || true)" != "$QWEN4_MAYA_REV" ] || [ ! -f "$maya/maya.sh" ] \
+    || [ "$(cat "$applied" 2>/dev/null || true)" != "$QWEN4_MAYA_PATCH_ID" ]; then
+    rm -f "$applied"
     git -C "$maya" cat-file -e "$QWEN4_MAYA_REV^{commit}" 2>/dev/null \
       || git -C "$maya" fetch --quiet --filter=blob:none origin "$QWEN4_MAYA_REV"
     git -C "$maya" checkout --quiet --force --detach "$QWEN4_MAYA_REV"
+    # git am はコミットを作り HEAD が QWEN4_MAYA_REV から外れるので使わない。
+    for patch in "${QWEN4_MAYA_PATCHES[@]}"; do
+      git -C "$maya" apply --whitespace=nowarn "$patch"
+    done
+    printf '%s' "$QWEN4_MAYA_PATCH_ID" > "$applied"
   fi
 
   echo "== $engine 3/5 BF16: $QWEN4_LORA merged into $QWEN4_BASE_ID"
@@ -124,7 +135,7 @@ setup() {
   else
     rm -f "$QWEN4_STAMP"
     # Maya は総メモリを基に nvcc のジョブ数を決める。
-    if [ ! -x "$QWEN4_ENGINE" ] || [ "${prev%% *}" != "maya@$QWEN4_MAYA_REV" ]; then
+    if [ ! -x "$QWEN4_ENGINE" ] || [ "${prev%% *}" != "$QWEN4_MAYA_BUILD" ]; then
       stop_for_build
     fi
     env PATH="$CUDA_HOME/bin:$PATH" "$maya/maya.sh" --setup --yes --plain --no-start \
@@ -172,7 +183,10 @@ run() {
   export MAYA_API_KEY
   export LD_LIBRARY_PATH="$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
   export PATH="$CUDA_HOME/bin:$PATH"
-  set_defaults MAYA_WEB_UI=0
+  set_defaults MAYA_WEB_UI=0 MAYA_Q4_SNAPSHOTS=32 \
+    MAYA_Q4_DECODE_SHARE=30 MAYA_Q4_PREFILL_ORDER=shortest \
+    MAYA_Q4_SLOT_KEEP=1 MAYA_Q4_SHARED_KEEP=1 MAYA_Q4_SLOT_COPY=1 MAYA_Q4_SLOT_CAP=16 MAYA_Q4_SLOT_MIB=8192 \
+    MAYA_Q4_SLOT_DIR="$QWEN4_MAYA_DIR/slots" MAYA_Q4_SLOT_DIR_MIB=65536
   # モデルのページキャッシュを解放し、Maya が GPU に配置できる重みの領域を確保する。
   find "$QWEN4_MODEL_DIR" "$HOME/models" -type f \( -name '*.gguf' -o -name '*.safetensors' \) \
     -exec dd if={} iflag=nocache count=0 status=none \; 2>/dev/null || true

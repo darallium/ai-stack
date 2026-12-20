@@ -25,7 +25,7 @@ systemd のタイマーは毎日 03:30 に Open WebUI のバックアップを�
 - Linux と systemd のユーザーサービス、`git`、`curl` が必要です。
 - mise 2026.11.0 以降と Nix 2.24 以降が必要です。Nix では `nix-command` と `flakes` を有効にしてください。
 - リポジトリは `~/workdir/ai-stack` に置きます。`mise.toml` のサービス定義がこのパスを参照します。
-- LLM API を使う場合は DGX Spark（aarch64 / GB10）、CUDA 13、`gcc`、`g++`、`cmake`、Python 3.10 以降と `python3-venv` が必要です。ランタイムを含む空き容量の目安は、Qwen4 が約 190 GiB、Qwen3.8-Flash-Next が約 85 GiB、GLM が約 120 GiB です。
+- LLM API を使う場合は DGX Spark（aarch64 / GB10）、CUDA 13、`gcc`、`g++`、`cmake`、Python 3.10 以降と `python3-venv` が必要です。ランタイムを含む空き容量の目安は、Qwen4 が約 190 GiB（会話キャッシュの書き出し用に別途最大 64 GiB）、Qwen3.8-Flash-Next が約 85 GiB、GLM が約 120 GiB です。
 
 `nix config show experimental-features` で Nix の実験的機能を確認します。必要な機能が無効なら、Nix の設定で `experimental-features = nix-command flakes` を指定してください。
 
@@ -131,6 +131,15 @@ Project Maya はセットアップ時に `~/.local/share/ai-stack/maya/maya-qwen
 - `QWEN4_DRAFTING` は MTP による投機的デコードを設定します。`QWEN4_MAX_NUM_SEQS=1` のときは `mtp`（既定）、`measure`（初回起動時に速度を測って決定）、`off`（無効）から選べます。並列数が 2 以上のときは `off` を使います。
 - `QWEN4_QUANT` はモデルの量子化形式です。既定の `UD-Q8_K_XL` は約 62 GB です。容量やメモリに合わせて `UD-Q5_K_XL` なども指定できます。
 - `QWEN4_QUANT=BF16` を指定すると、セットアップが BF16 のベースモデル（約 113 GB）と LoRA を取得します。合成したモデルは `~/models/Qwen4-35B-A3B-abliterated-UD-GGUF/BF16/` に保存します。ベースモデルは `~/models/Qwen4-35B-A3B-GGUF` に残ります。並列数を増やすと統合メモリを多く使います。メモリに収まらない重みを SSD から読む場合は、プロンプトの処理が遅くなることがあります。
+
+ai-stack は Project Maya に [`patches/maya/`](patches/maya/) のパッチを当ててからビルドします。パッチを変更した場合も `mise run llm:setup` を再実行してください。パッチは、複数リクエストを並列に処理するときのプロンプト処理と会話キャッシュを次のように変更します。
+
+- プロンプトを読む間も、生成中のリクエストは処理時間の 30% を使って生成を続けます（`MAYA_Q4_DECODE_SHARE`）。複数のプロンプトは、残りの短いものから順に読みます（`MAYA_Q4_PREFILL_ORDER=shortest`）。
+- 退避した会話の状態を全リクエスト枠で共有します（`MAYA_Q4_SLOT_KEEP`、`MAYA_Q4_SHARED_KEEP`）。会話の続きが届くと、どの枠でもプロンプトを先頭から読み直さずに再開します。RAM には最大 16 会話、合計 8 GiB まで退避します（`MAYA_Q4_SLOT_CAP`、`MAYA_Q4_SLOT_MIB`）。
+- 実行中の会話と同じ履歴で始まるリクエストは、その会話の状態を複製してから開始します（`MAYA_Q4_SLOT_COPY`）。
+- RAM から外れた 16,384 トークン以上の会話は `~/.local/share/ai-stack/maya/slots/` に書き出します（`MAYA_Q4_SLOT_DIR`、合計 64 GiB まで）。停止時は全会話を書き出すため、再起動後もその続きから再開できます。
+
+これらの値は `~/.config/ai-stack/llm.env` で上書きできます。エンジンログの各リクエストの行末にある `reused from` は、再開に使った状態（`live`、`kept`、`disk`、`copy`、`none`）を示します。
 
 Project Maya が提供する API は `/v1/chat/completions`、`/v1/responses`、`/v1/messages`、`/v1/models` です。`/v1/completions` と `/v1/embeddings` は 404 を返します。
 
